@@ -64,7 +64,6 @@ target/
 *.sublime-workspace
 .idea/
 # .vscode/
-.agent/
 .code-workspace
 
 # Self-generated files
