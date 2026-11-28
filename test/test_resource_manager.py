@@ -4,9 +4,10 @@ import os
 import struct
 import sys
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
-from PIL import Image
+import pytest
+from PIL import Image, ImageDraw
 
 sys.path.insert(
     0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src"))
@@ -17,6 +18,11 @@ from resource_manager import ResourceManager
 
 REFERENCE = Path(__file__).resolve().parent.parent / "reference"
 UFO_DIR = REFERENCE / "UFO"
+
+needs_ufo = pytest.mark.skipif(
+    not (UFO_DIR / "GEODATA" / "PALETTES.DAT").is_file(),
+    reason="reference/UFO vanilla files not present",
+)
 
 
 def _make_synthetic_basebits_ufo(
@@ -114,8 +120,9 @@ def test_resource_manager_path_traversal_blocked(tmp_path):
     assert rm.get_sprite("EVIL_SPRITE") is None
 
 
+@needs_ufo
 def test_resource_manager_vanilla_resolution_and_getters(tmp_path):
-    # Mock data manager pointing to real reference folder if available
+    # Point data manager at the local reference/UFO folder
     dm = MagicMock()
     dm.base_path = str(REFERENCE)
     dm.master = "xcom1"
@@ -131,31 +138,30 @@ def test_resource_manager_vanilla_resolution_and_getters(tmp_path):
 
     rm = ResourceManager(dm, cache_dir=tmp_path / "cache")
 
-    if (UFO_DIR / "GEODATA" / "PALETTES.DAT").is_file():
-        # Facility sprite
-        fac_img = rm.get_facility_sprite("STR_ACCESS_LIFT", ctk_image=False)
-        assert isinstance(fac_img, Image.Image)
-        assert fac_img.size == (32, 40)
+    # Facility sprite
+    fac_img = rm.get_facility_sprite("STR_ACCESS_LIFT", ctk_image=False)
+    assert isinstance(fac_img, Image.Image)
+    assert fac_img.size == (32, 40)
 
-        # Item sprite
-        item_img = rm.get_item_sprite("STR_LASER_RIFLE", ctk_image=False)
-        assert isinstance(item_img, Image.Image)
-        assert item_img.size == (32, 48)
+    # Item sprite
+    item_img = rm.get_item_sprite("STR_LASER_RIFLE", ctk_image=False)
+    assert isinstance(item_img, Image.Image)
+    assert item_img.size == (32, 48)
 
-        # Smoke sprite
-        smoke_img = rm.get_smoke_sprite(0, ctk_image=False)
-        assert isinstance(smoke_img, Image.Image)
-        assert smoke_img.size == (32, 40)
+    # Smoke sprite
+    smoke_img = rm.get_smoke_sprite(0, ctk_image=False)
+    assert isinstance(smoke_img, Image.Image)
+    assert smoke_img.size == (32, 40)
 
-        # get_sprite archive fallback
-        archive_sprite = rm.get_sprite("BASEBITS.PCK", index=17, ctk_image=False)
-        assert isinstance(archive_sprite, Image.Image)
-        assert archive_sprite.size == (32, 40)
+    # get_sprite archive fallback
+    archive_sprite = rm.get_sprite("BASEBITS.PCK", index=17, ctk_image=False)
+    assert isinstance(archive_sprite, Image.Image)
+    assert archive_sprite.size == (32, 40)
 
-        # Dict argument support
-        dict_fac = rm.get_facility_sprite({"spriteFacility": 18}, ctk_image=False)
-        assert isinstance(dict_fac, Image.Image)
-        assert dict_fac.size == (32, 40)
+    # Dict argument support
+    dict_fac = rm.get_facility_sprite({"spriteFacility": 18}, ctk_image=False)
+    assert isinstance(dict_fac, Image.Image)
+    assert dict_fac.size == (32, 40)
 
 
 def test_resource_manager_mod_override_over_vanilla(tmp_path):
@@ -385,11 +391,9 @@ def test_render_base_layout_hangars_and_parked_craft(tmp_path):
     assert img.getpixel((5 * 64, 5 * 64)) == (40, 40, 40, 255)
 
 
+@needs_ufo
 def test_render_base_layout_real_ufo(tmp_path):
     """Verify render_base_layout works end-to-end with real UFO BASEBITS.PCK."""
-    if not (UFO_DIR / "GEODATA" / "PALETTES.DAT").is_file():
-        return
-
     dm = MagicMock()
     dm.base_path = str(REFERENCE)
     dm.master = "xcom1"
@@ -539,8 +543,24 @@ def test_get_soldier_sprite_mod_sheet_and_recolor(tmp_path):
 
 def test_render_game_text_and_storage_tile(tmp_path):
     """Game font renders counts cleanly onto 64x96 storage grid tiles."""
+    ufo_dir = _make_synthetic_basebits_ufo(tmp_path)
+    (ufo_dir / "UNITS").mkdir(parents=True, exist_ok=True)
+    frame0 = bytes([0, 1, 0xFF])
+    (ufo_dir / "UNITS" / "BIGOBS.PCK").write_bytes(frame0)
+    (ufo_dir / "UNITS" / "BIGOBS.TAB").write_bytes(struct.pack("<H", 0))
+
+    lang_dir = tmp_path / "common" / "Language"
+    lang_dir.mkdir(parents=True, exist_ok=True)
+    font_sheet = Image.new("RGBA", (128, 54), (0, 0, 0, 0))
+    font_draw = ImageDraw.Draw(font_sheet)
+    for idx in range(94):
+        gx = (idx % 16) * 8
+        gy = (idx // 16) * 9
+        font_draw.rectangle((gx, gy + 1, gx + 4, gy + 7), fill=(255, 255, 255, 255))
+    font_sheet.save(lang_dir / "FontSmall.png")
+
     dm = MagicMock()
-    dm.base_path = str(REFERENCE if (REFERENCE / "common").is_dir() else tmp_path)
+    dm.base_path = str(tmp_path)
     dm.master = "xcom1"
     dm.extraSprites = {}
     dm.items = {"STR_LASER_RIFLE": {"bigSprite": 0}}
@@ -560,7 +580,7 @@ def test_render_game_text_and_storage_tile(tmp_path):
 
     # Fallback path without FontSmall.png also produces valid RGBA image
     dm_empty = MagicMock()
-    dm_empty.base_path = str(tmp_path)
+    dm_empty.base_path = str(tmp_path / "no_font")
     rm_fallback = ResourceManager(dm_empty, cache_dir=tmp_path / "cache2")
     fallback_txt = rm_fallback.render_game_text("99", scale=1)
     assert fallback_txt.mode == "RGBA" and fallback_txt.getbbox() is not None
@@ -600,3 +620,128 @@ def test_render_storage_grid_packs_items_without_text_labels(tmp_path):
     assert grid_img.height >= 6 * 32
     assert grid_img.height % 32 == 0
     assert rm.render_storage_grid([], grid_cols=6, scale=2, ctk_image=False) is None
+
+
+def test_soldier_sprite_cache_distinguishes_palette_groups(tmp_path):
+    """Armors sharing sheet and target color but differing in group do not collide."""
+    mod_dir = tmp_path / "mod"
+    mod_dir.mkdir()
+
+    sheet = Image.new("P", (128, 40), 0)
+    pal = [0] * 768
+    pal[96 * 3 : 96 * 3 + 3] = [200, 10, 10]  # group 6 base: red
+    pal[112 * 3 : 112 * 3 + 3] = [10, 10, 200]  # group 7 base: blue
+    pal[160 * 3 : 160 * 3 + 3] = [10, 200, 10]  # target ramp: green
+    sheet.putpalette(pal)
+    sheet.info["transparency"] = 0
+    sheet.putpixel((3 * 32, 0), 96)
+    sheet.putpixel((3 * 32 + 1, 0), 112)
+    sheet.save(mod_dir / "unit.png", transparency=0)
+
+    dm = MagicMock()
+    dm.base_path = str(tmp_path)
+    dm.extraSprites = {
+        "MOD_UNIT.PCK": {
+            "subX": 32,
+            "subY": 40,
+            "_source_dir": str(mod_dir),
+            "_file_sources": {0: str(mod_dir)},
+            "files": {0: "unit.png"},
+        }
+    }
+    dm.armors = {
+        "STR_GROUP6": {
+            "spriteSheet": "MOD_UNIT.PCK",
+            "drawingRoutine": 4,
+            "spriteFaceGroup": 6,
+            "spriteFaceColor": [160, 160],
+        },
+        "STR_GROUP7": {
+            "spriteSheet": "MOD_UNIT.PCK",
+            "drawingRoutine": 4,
+            "spriteFaceGroup": 7,
+            "spriteFaceColor": [160, 160],
+        },
+    }
+
+    rm = ResourceManager(dm, cache_dir=tmp_path / "cache")
+    img6 = rm.get_soldier_sprite(
+        MagicMock(armor="STR_GROUP6", gender=0, look=0), ctk_image=False
+    )
+    img7 = rm.get_soldier_sprite(
+        MagicMock(armor="STR_GROUP7", gender=0, look=0), ctk_image=False
+    )
+
+    assert img6 is not None and img7 is not None
+    assert img6.getpixel((0, 0)) == (10, 200, 10, 255)
+    assert img6.getpixel((1, 0)) == (10, 10, 200, 255)
+    assert img7.getpixel((0, 0)) == (200, 10, 10, 255)
+    assert img7.getpixel((1, 0)) == (10, 200, 10, 255)
+
+
+def test_path_traversal_cross_drive_returns_none(tmp_path):
+    """os.path.commonpath ValueError on cross-drive paths returns None safely."""
+    mod_dir = tmp_path / "mod"
+    mod_dir.mkdir()
+    dm = MagicMock()
+    dm.extraSprites = {
+        "EVIL_SPRITE": {
+            "_source_dir": str(mod_dir),
+            "files": {0: "icon.png"},
+        }
+    }
+    rm = ResourceManager(dm, cache_dir=tmp_path / "cache")
+
+    with patch("resource_manager.os.path.commonpath", side_effect=ValueError):
+        assert rm.get_sprite("EVIL_SPRITE", ctk_image=False) is None
+
+
+def test_find_grid_slot_guards_and_clamps():
+    """_find_grid_slot validates grid_cols >= 1 and clamps oversize item widths."""
+    with pytest.raises(ValueError):
+        ResourceManager._find_grid_slot([], 0, 1, 1)
+
+    occupied: list[list[bool]] = []
+    assert ResourceManager._find_grid_slot(occupied, 4, 10, 2) == (0, 0)
+    assert len(occupied) == 2 and all(occupied[0]) and all(occupied[1])
+
+
+def test_clear_cache_refuses_unsafe_directories(tmp_path, monkeypatch):
+    """clear_cache refuses to delete Path.home() or filesystem roots."""
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    marker = fake_home / "keep.txt"
+    marker.write_text("do not delete")
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+    rm_home = ResourceManager(MagicMock(), cache_dir=fake_home)
+    rm_home.clear_cache()
+    assert marker.exists()
+
+    rm_root = ResourceManager(MagicMock(), cache_dir=Path(tmp_path.anchor))
+    rm_root.clear_cache()
+    assert Path(tmp_path.anchor).exists()
+
+
+def test_vanilla_extractor_reinitializes_when_base_path_changes(tmp_path):
+    """Changing data_manager.base_path switches vanilla_extractor without reset()."""
+    _make_synthetic_basebits_ufo(tmp_path / "game_a", frame_colors={0: 1, 1: 1})
+    _make_synthetic_basebits_ufo(tmp_path / "game_b", frame_colors={0: 3, 1: 3})
+
+    dm = MagicMock()
+    dm.base_path = str(tmp_path / "game_a")
+    dm.master = "xcom1"
+    dm.extraSprites = {}
+
+    rm = ResourceManager(dm, cache_dir=tmp_path / "cache")
+    img_a = rm.get_basebit_sprite(0, ctk_image=False)
+    assert img_a is not None
+    assert img_a.getpixel((0, 0)) == (252, 0, 0, 255)
+    ext_a = rm.vanilla_extractor
+
+    dm.base_path = str(tmp_path / "game_b")
+    img_b = rm.get_basebit_sprite(1, ctk_image=False)
+    assert img_b is not None
+    assert img_b.getpixel((0, 0)) == (0, 0, 252, 255)
+    assert rm.vanilla_extractor is not ext_a

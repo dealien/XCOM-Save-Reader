@@ -1,3 +1,4 @@
+import logging
 from tkinter import ttk
 from typing import Any
 
@@ -7,6 +8,8 @@ try:
     from PIL import ImageTk
 except Exception:  # pragma: no cover - fallback when PIL is mocked in tests
     ImageTk = None
+
+logger = logging.getLogger(__name__)
 
 
 class SoldierListView(ctk.CTkFrame):
@@ -163,8 +166,12 @@ class SoldierListView(ctk.CTkFrame):
                         photo = ImageTk.PhotoImage(pil_img)
                         self._row_images.append(photo)
                         insert_kwargs["image"] = photo
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        logger.debug(
+                            "Failed to create PhotoImage for soldier %s: %s",
+                            soldier.id,
+                            e,
+                        )
             self.tree.insert("", "end", **insert_kwargs)
 
         # Add event handler for row selection

@@ -35,6 +35,14 @@ BASEBIT_CRAFT_OFFSET = 33
 BASEBIT_RANK_OFFSET = 42
 
 
+def _is_path_within(root: str, target: str) -> bool:
+    """Return True if target resides inside root, guarding cross-drive paths."""
+    try:
+        return os.path.commonpath([root, target]) == root
+    except ValueError:
+        return False
+
+
 def _composite_tile(
     canvas: Image.Image,
     tile: Image.Image | None,
@@ -70,6 +78,7 @@ class ResourceManager:
         )
         self.vanilla_extractor = vanilla_extractor
         self._injected_extractor = vanilla_extractor is not None
+        self._extractor_source: tuple[str, str] | None = None
         self._font_small_img: Image.Image | None = None
         self._font_small_checked = False
 
@@ -80,10 +89,17 @@ class ResourceManager:
         self._font_small_checked = False
         if not self._injected_extractor:
             self.vanilla_extractor = None
+            self._extractor_source = None
 
     def clear_cache(self) -> None:
         """Reset in-memory caches and remove on-disk decoded sprite cache."""
         self.reset()
+        resolved = self.cache_dir.resolve()
+        if resolved == resolved.parent or resolved == Path.home().resolve():
+            logger.warning(
+                "Refusing to remove unsafe sprite cache directory: %s", self.cache_dir
+            )
+            return
         if self.cache_dir.is_dir():
             try:
                 shutil.rmtree(self.cache_dir)
@@ -114,7 +130,7 @@ class ResourceManager:
 
     def _get_vanilla_extractor(self) -> VanillaAssetExtractor | None:
         """Lazily initialize and return a VanillaAssetExtractor if available."""
-        if self.vanilla_extractor is not None:
+        if self._injected_extractor:
             return self.vanilla_extractor
 
         if self.data_manager is None or not getattr(
@@ -124,6 +140,12 @@ class ResourceManager:
 
         base_path = Path(self.data_manager.base_path)
         master = getattr(self.data_manager, "master", "xcom1")
+        source = (str(base_path), str(master))
+        if self.vanilla_extractor is not None and self._extractor_source == source:
+            return self.vanilla_extractor
+
+        self.vanilla_extractor = None
+        self._extractor_source = None
 
         # Try master-preferred directories first, then fallbacks
         preferred = ["TFTD", "xcom2"] if master == "xcom2" else ["UFO", "xcom1"]
@@ -165,6 +187,7 @@ class ResourceManager:
                         self.vanilla_extractor = VanillaAssetExtractor(
                             game_dir=candidate_dir, cache_dir=cache_subdir
                         )
+                        self._extractor_source = source
                         logger.info(
                             "Initialized VanillaAssetExtractor with game_dir: %s",
                             candidate_dir,
@@ -228,7 +251,7 @@ class ResourceManager:
         # Prevent path traversal (e.g. "../../secrets")
         resolved = os.path.realpath(abs_path)
         root = os.path.realpath(source_dir)
-        if os.path.commonpath([root, resolved]) != root:
+        if not _is_path_within(root, resolved):
             logger.warning(f"Blocked path traversal attempt: {rel_path}")
             return None
 
@@ -681,7 +704,7 @@ class ResourceManager:
 
         resolved = os.path.realpath(os.path.join(source_dir, rel_path))
         root = os.path.realpath(source_dir)
-        if os.path.commonpath([root, resolved]) != root or not os.path.exists(resolved):
+        if not _is_path_within(root, resolved) or not os.path.exists(resolved):
             return None
 
         try:
@@ -758,7 +781,8 @@ class ResourceManager:
 
         cache_key = (
             f"soldier_{sprite_sheet}_{gender}_{look}_{forced_torso}_"
-            f"{drawing_routine}_{face_color}_{hair_color}_{size}_{ctk_image}"
+            f"{drawing_routine}_{face_group}_{face_color}_{hair_group}_{hair_color}_"
+            f"{size}_{ctk_image}"
         )
         if cache_key in self.image_cache:
             return self.image_cache[cache_key]
@@ -1011,6 +1035,10 @@ class ResourceManager:
         inv_h: int,
     ) -> tuple[int, int]:
         """Find the first free top-to-bottom, left-to-right 2D grid slot."""
+        if grid_cols < 1:
+            raise ValueError("grid_cols must be >= 1")
+        inv_w = max(1, min(grid_cols, inv_w))
+        inv_h = max(1, inv_h)
         gy = 0
         while True:
             while len(occupied) < gy + inv_h:

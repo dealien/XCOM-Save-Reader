@@ -26,6 +26,8 @@ class BaseView(ctk.CTkFrame):
         self.soldier_sort_reverse = False
         self.storage_sort_mode = "Name"
         self._soldier_row_images: list[Any] = []
+        self._storage_search_after_id: str | None = None
+        self._last_storage_render_state: tuple[str, str] | None = None
 
         # Configure grid
         self.grid_rowconfigure(1, weight=1)
@@ -357,8 +359,12 @@ class BaseView(ctk.CTkFrame):
                         photo = ImageTk.PhotoImage(pil_img)
                         self._soldier_row_images.append(photo)
                         insert_kwargs["image"] = photo
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        logger.debug(
+                            "Failed to create PhotoImage for soldier %s: %s",
+                            item["id"],
+                            e,
+                        )
 
             self.soldier_tree.insert("", "end", **insert_kwargs)
 
@@ -423,7 +429,25 @@ class BaseView(ctk.CTkFrame):
             soldier_id = selected[0]
             self.controller.show_soldier_view(soldier_id, previous_view=BaseView)
 
+    def _cancel_storage_search_timer(self) -> None:
+        """Cancel any pending debounced storage search refresh."""
+        after_id = getattr(self, "_storage_search_after_id", None)
+        if after_id is not None and hasattr(self, "after_cancel"):
+            try:
+                self.after_cancel(after_id)
+            except Exception:
+                pass
+        self._storage_search_after_id = None
+
+    def _get_storage_search_query(self) -> str:
+        """Return normalized storage search text."""
+        if getattr(self, "storage_search_entry", None) is not None:
+            return self.storage_search_entry.get().strip().lower()
+        return ""
+
     def render_storage(self, base):
+        self._cancel_storage_search_timer()
+        self._last_storage_render_state = None
         frame = self.tab_storage
         self.clear_frame(frame)
 
@@ -483,15 +507,17 @@ class BaseView(ctk.CTkFrame):
             right_pane, placeholder_text="Search items..."
         )
         self.storage_search_entry.grid(row=0, column=0, sticky="ew", padx=8, pady=8)
-        self.storage_search_entry.bind(
-            "<KeyRelease>", lambda _event: self._filter_storage_items()
-        )
+        self.storage_search_entry.bind("<KeyRelease>", self._schedule_storage_filter)
 
         self.storage_list_scroll = ctk.CTkScrollableFrame(right_pane)
         self.storage_list_scroll.grid(
             row=1, column=0, sticky="nsew", padx=6, pady=(0, 6)
         )
 
+        self._last_storage_render_state = (
+            "",
+            getattr(self, "storage_sort_mode", "Name"),
+        )
         self._populate_storage_views(self._storage_items)
 
     @staticmethod
@@ -541,14 +567,29 @@ class BaseView(ctk.CTkFrame):
             return sorted(items, key=_list_order)
         return sorted(items, key=lambda x: (x[1].lower(), x[0]))
 
-    def _on_storage_sort_change(self, mode):
-        self.storage_sort_mode = mode
-        self._filter_storage_items()
+    def _schedule_storage_filter(self, _event=None) -> None:
+        query = self._get_storage_search_query()
+        state = (query, getattr(self, "storage_sort_mode", "Name"))
+        if state == getattr(self, "_last_storage_render_state", None):
+            return
+        self._cancel_storage_search_timer()
+        if hasattr(self, "after"):
+            self._storage_search_after_id = self.after(150, self._filter_storage_items)
+        else:
+            self._filter_storage_items()
 
-    def _filter_storage_items(self):
-        query = ""
-        if getattr(self, "storage_search_entry", None) is not None:
-            query = self.storage_search_entry.get().strip().lower()
+    def _on_storage_sort_change(self, mode):
+        self._cancel_storage_search_timer()
+        self.storage_sort_mode = mode
+        self._filter_storage_items(force=True)
+
+    def _filter_storage_items(self, force: bool = False):
+        self._storage_search_after_id = None
+        query = self._get_storage_search_query()
+        state = (query, getattr(self, "storage_sort_mode", "Name"))
+        if not force and state == getattr(self, "_last_storage_render_state", None):
+            return
+        self._last_storage_render_state = state
         items = getattr(self, "_storage_items", [])
         if query:
             filtered = [

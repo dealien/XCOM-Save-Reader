@@ -54,9 +54,19 @@ class _DummyButton:
 class TestSoldierView(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls._original_modules = {
+        original_modules = {
             "customtkinter": sys.modules.get("customtkinter"),
         }
+
+        def _restore_modules():
+            for mod_name, original_mod in original_modules.items():
+                if original_mod is None:
+                    sys.modules.pop(mod_name, None)
+                else:
+                    sys.modules[mod_name] = original_mod
+            sys.modules.pop("views.soldier_view", None)
+
+        cls.addClassCleanup(_restore_modules)
 
         mock_ctk = MagicMock()
         mock_ctk.CTkFrame = _DummyFrame
@@ -70,15 +80,6 @@ class TestSoldierView(unittest.TestCase):
         import views.soldier_view
 
         cls.SoldierView = views.soldier_view.SoldierView
-
-    @classmethod
-    def tearDownClass(cls):
-        for mod_name, original_mod in cls._original_modules.items():
-            if original_mod is None:
-                sys.modules.pop(mod_name, None)
-            else:
-                sys.modules[mod_name] = original_mod
-        sys.modules.pop("views.soldier_view", None)
 
     def test_update_view_sets_large_soldier_sprite(self):
         controller = MagicMock()

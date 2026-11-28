@@ -346,17 +346,19 @@ def decode_scr_bytes(
     palette: Sequence[RGBA],
     width: int = FULLSCREEN_WIDTH,
     height: int = FULLSCREEN_HEIGHT,
+    transparent_index_zero: bool = True,
 ) -> Image.Image:
     """Decode an uncompressed ``.SCR`` or raw image ``.DAT`` file (default 320x200)."""
     total_pixels = width * height
-    pixels: list[RGBA] = [(0, 0, 0, 0)] * total_pixels
+    bg: RGBA = (0, 0, 0, 0) if transparent_index_zero else (0, 0, 0, 255)
+    pixels: list[RGBA] = [bg] * total_pixels
     limit = min(len(scr_data), total_pixels)
     for idx in range(limit):
         color_idx = scr_data[idx]
         if color_idx != 0:
             pixels[idx] = palette[color_idx]
 
-    img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    img = Image.new("RGBA", (width, height), bg)
     img.putdata(pixels)
     return img
 
@@ -553,6 +555,7 @@ class VanillaAssetExtractor:
         self._palettes: list[list[RGBA]] | None = None
         self._archive_cache: dict[tuple[str, int], list[Image.Image]] = {}
         self._raw_unit_cache: dict[str, tuple[bytes, list[int]]] = {}
+        self._resolved_path_cache: dict[str, Path] = {}
 
     def _ensure_secure_cache_dir(self) -> None:
         self.cache_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -563,6 +566,11 @@ class VanillaAssetExtractor:
 
     def _resolve_case_insensitive(self, relative_path: str) -> Path | None:
         """Find a file in ``game_dir`` regardless of DOS upper/lowercase naming."""
+        key = relative_path.replace("\\", "/").lower()
+        cached = self._resolved_path_cache.get(key)
+        if cached is not None and cached.is_file():
+            return cached
+
         current = self.game_dir
         for part in Path(relative_path).parts:
             if not current.is_dir():
@@ -578,7 +586,10 @@ class VanillaAssetExtractor:
             if match is None:
                 return None
             current = match
-        return current if current.is_file() else None
+        if current.is_file():
+            self._resolved_path_cache[key] = current
+            return current
+        return None
 
     def get_palette(self, palette_index: int = PALETTE_BASESCAPE) -> list[RGBA]:
         """Return the requested 256-color RGBA palette from ``GEODATA/PALETTES.DAT``."""
@@ -639,13 +650,21 @@ class VanillaAssetExtractor:
         safe_name = archive_name.replace("/", "_").replace("\\", "_").replace(".", "_")
         return self.cache_dir / f"{safe_name}_pal{palette_index}_{sprite_index:04d}.png"
 
-    def _is_cache_fresh(self, cached_path: Path, pck_rel_path: str) -> bool:
+    def _is_cache_fresh(
+        self,
+        cached_path: Path,
+        pck_rel_path: str,
+        tab_rel_path: str | None = None,
+    ) -> bool:
         """Return True if cached PNG exists and is no older than its source files."""
         if not cached_path.is_file():
             return False
 
         cached_mtime = cached_path.stat().st_mtime
-        for rel_path in (pck_rel_path, "GEODATA/PALETTES.DAT"):
+        rel_paths = [pck_rel_path, "GEODATA/PALETTES.DAT"]
+        if tab_rel_path is not None:
+            rel_paths.append(tab_rel_path)
+        for rel_path in rel_paths:
             src_path = self._resolve_case_insensitive(rel_path)
             if src_path is not None and src_path.stat().st_mtime > cached_mtime:
                 return False
@@ -665,7 +684,7 @@ class VanillaAssetExtractor:
         cached_path = self.get_cached_sprite_path(
             pck_rel_path, sprite_index, palette_index
         )
-        if self._is_cache_fresh(cached_path, pck_rel_path):
+        if self._is_cache_fresh(cached_path, pck_rel_path, tab_rel_path):
             return Image.open(cached_path).convert("RGBA")
 
         if cached_path.is_file():
@@ -778,20 +797,51 @@ class VanillaAssetExtractor:
 
 def _extract_all(extractor: VanillaAssetExtractor) -> int:
     """Decode every BASEBITS, BIGOBS, and SMOKE frame into the extractor's cache dir."""
+    archives = (
+        (
+            "GEOGRAPH/BASEBITS.PCK",
+            "GEOGRAPH/BASEBITS.TAB",
+            PALETTE_BASESCAPE,
+            DEFAULT_PCK_WIDTH,
+            DEFAULT_PCK_HEIGHT,
+            extractor.get_basebit_sprite,
+        ),
+        (
+            "UNITS/BIGOBS.PCK",
+            "UNITS/BIGOBS.TAB",
+            PALETTE_BATTLESCAPE,
+            DEFAULT_PCK_WIDTH,
+            BIGOBS_PCK_HEIGHT,
+            extractor.get_bigob_sprite,
+        ),
+        (
+            "UFOGRAPH/SMOKE.PCK",
+            "UFOGRAPH/SMOKE.TAB",
+            PALETTE_BATTLESCAPE,
+            DEFAULT_PCK_WIDTH,
+            DEFAULT_PCK_HEIGHT,
+            extractor.get_smoke_sprite,
+        ),
+    )
     total = 0
-    for getter in (
-        extractor.get_basebit_sprite,
-        extractor.get_bigob_sprite,
-        extractor.get_smoke_sprite,
-    ):
-        index = 0
-        while True:
-            try:
-                getter(index)
-            except IndexError:
-                break
-            index += 1
-        total += index
+    for (
+        pck_rel_path,
+        tab_rel_path,
+        palette_index,
+        width,
+        height,
+        getter,
+    ) in archives:
+        frames = extractor._load_archive(
+            pck_rel_path,
+            tab_rel_path,
+            palette_index,
+            width=width,
+            height=height,
+        )
+        for index in range(len(frames)):
+            getter(index)
+        total += len(frames)
     return total
 
 

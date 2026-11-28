@@ -304,3 +304,23 @@ class TestGameDataManager:
         dm2.index_mods()
         dm2.load_all(mod_list)
         assert dm2.get_armor("STR_A2")["spriteSheet"] == "XCOM_1.PCK"
+
+    def test_duplicate_anchor_safe_loader_recursive_and_duplicate(self):
+        """_DuplicateAnchorSafeLoader supports recursive and overwritten anchors."""
+        from src.data_manager import _DuplicateAnchorSafeLoader
+
+        yaml_text = (
+            "first: &Item\n"
+            "  val: 1\n"
+            "second: &Item\n"
+            "  val: 2\n"
+            "recursive: &Rec\n"
+            "  name: self_ref\n"
+            "  parent: *Rec\n"
+        )
+        docs = list(yaml.load_all(yaml_text, Loader=_DuplicateAnchorSafeLoader))
+        doc = docs[0]
+        assert doc["first"]["val"] == 1
+        assert doc["second"]["val"] == 2
+        assert doc["recursive"]["name"] == "self_ref"
+        assert doc["recursive"]["parent"] is doc["recursive"]

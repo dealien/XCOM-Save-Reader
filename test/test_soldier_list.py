@@ -78,11 +78,21 @@ class _DummyTreeview:
 class TestSoldierListView(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls._original_modules = {
+        original_modules = {
             "customtkinter": sys.modules.get("customtkinter"),
             "tkinter": sys.modules.get("tkinter"),
             "tkinter.ttk": sys.modules.get("tkinter.ttk"),
         }
+
+        def _restore_modules():
+            for mod_name, original_mod in original_modules.items():
+                if original_mod is None:
+                    sys.modules.pop(mod_name, None)
+                else:
+                    sys.modules[mod_name] = original_mod
+            sys.modules.pop("views.soldier_list", None)
+
+        cls.addClassCleanup(_restore_modules)
 
         mock_ctk = MagicMock()
         mock_ctk.CTkFrame = _DummyFrame
@@ -103,15 +113,6 @@ class TestSoldierListView(unittest.TestCase):
         import views.soldier_list
 
         cls.SoldierListView = views.soldier_list.SoldierListView
-
-    @classmethod
-    def tearDownClass(cls):
-        for mod_name, original_mod in cls._original_modules.items():
-            if original_mod is None:
-                sys.modules.pop(mod_name, None)
-            else:
-                sys.modules[mod_name] = original_mod
-        sys.modules.pop("views.soldier_list", None)
 
     def test_update_view_attaches_soldier_sprites(self):
         controller = MagicMock()

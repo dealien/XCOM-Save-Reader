@@ -31,15 +31,13 @@ class _DuplicateAnchorSafeLoader(yaml.SafeLoader):
         anchor = event.anchor
         self.descend_resolver(parent, index)
         if self.check_event(yaml.ScalarEvent):
-            node = self.compose_scalar_node(None)
+            node = self.compose_scalar_node(anchor)
         elif self.check_event(yaml.SequenceStartEvent):
-            node = self.compose_sequence_node(None)
+            node = self.compose_sequence_node(anchor)
         elif self.check_event(yaml.MappingStartEvent):
-            node = self.compose_mapping_node(None)
+            node = self.compose_mapping_node(anchor)
         else:
             node = None
-        if anchor is not None and node is not None:
-            self.anchors[anchor] = node
         self.ascend_resolver()
         return node
 

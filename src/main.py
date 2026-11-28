@@ -150,8 +150,6 @@ class App(ctk.CTk):
             try:
                 self.data_manager.load_all(mod_list)
                 self.translation_manager.load_all(mod_list)
-                if getattr(self, "resource_manager", None) is not None:
-                    self.resource_manager.reset()
             except Exception as e:
                 logger.error(f"Error loading rulesets or translations: {e}")
                 from tkinter import messagebox
@@ -160,6 +158,12 @@ class App(ctk.CTk):
                     "Data Error",
                     f"Could not load mod rulesets or translations.\nError: {e}",
                 )
+            else:
+                if getattr(self, "resource_manager", None) is not None:
+                    try:
+                        self.resource_manager.reset()
+                    except Exception as e:
+                        logger.warning("Error resetting resource manager: %s", e)
 
             # Load game data
             try:

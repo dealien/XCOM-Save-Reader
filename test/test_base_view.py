@@ -196,13 +196,23 @@ class TestBaseView(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         """Setup mocks for the entire class."""
-        cls._original_modules = {
+        original_modules = {
             "customtkinter": sys.modules.get("customtkinter"),
             "tkinter": sys.modules.get("tkinter"),
             "tkinter.ttk": sys.modules.get("tkinter.ttk"),
             "PIL": sys.modules.get("PIL"),
             "PIL.Image": sys.modules.get("PIL.Image"),
         }
+
+        def _restore_modules():
+            for mod_name, original_mod in original_modules.items():
+                if original_mod is None:
+                    sys.modules.pop(mod_name, None)
+                else:
+                    sys.modules[mod_name] = original_mod
+            sys.modules.pop("views.base_view", None)
+
+        cls.addClassCleanup(_restore_modules)
 
         mock_ctk = MagicMock()
         mock_ctk.CTkFrame = DummyCTkFrame
@@ -233,18 +243,6 @@ class TestBaseView(unittest.TestCase):
 
         global BaseView
         BaseView = views.base_view.BaseView
-
-    @classmethod
-    def tearDownClass(cls):
-        """Restore sys.modules to prevent test pollution."""
-        for mod_name, original_mod in cls._original_modules.items():
-            if original_mod is None:
-                sys.modules.pop(mod_name, None)
-            else:
-                sys.modules[mod_name] = original_mod
-
-        # Remove the imported module so it can be cleanly re-imported by other tests
-        sys.modules.pop("views.base_view", None)
 
     def setUp(self):
         self.mock_parent = MagicMock()
@@ -780,6 +778,39 @@ class TestBaseView(unittest.TestCase):
                 [("STR_M_ID", 5), ("STR_A_ID", 20), ("STR_Z_ID", 10)],
                 grid_cols=16,
                 scale=2,
+            )
+
+    def test_storage_search_debounce_and_noop_skip(self):
+        """Keystrokes debounce via after/after_cancel and unchanged state is skipped."""
+        base = MagicMock()
+        base.items = {"STR_RIFLE": 10, "STR_PISTOL": 5}
+
+        with patch("customtkinter.CTkLabel"):
+            self.view.render_storage(base)
+            self.mock_controller.resource_manager.reset_mock()
+
+            # Calling _filter_storage_items with unchanged state skips render.
+            self.view._filter_storage_items()
+            self.mock_controller.resource_manager.render_storage_grid.assert_not_called()
+
+            self.view.after = MagicMock(side_effect=["timer-1", "timer-2"])
+            self.view.after_cancel = MagicMock()
+
+            self.view.storage_search_entry.value = "r"
+            self.view._schedule_storage_filter()
+            self.view.after.assert_called_once()
+            self.mock_controller.resource_manager.render_storage_grid.assert_not_called()
+
+            self.view.storage_search_entry.value = "ri"
+            self.view._schedule_storage_filter()
+            self.view.after_cancel.assert_called_once_with("timer-1")
+            assert self.view.after.call_count == 2
+            self.mock_controller.resource_manager.render_storage_grid.assert_not_called()
+
+            scheduled_cb = self.view.after.call_args.args[1]
+            scheduled_cb()
+            self.mock_controller.resource_manager.render_storage_grid.assert_called_once_with(
+                [("STR_RIFLE", 10)], grid_cols=16, scale=2
             )
 
 

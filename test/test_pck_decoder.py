@@ -114,6 +114,7 @@ def test_decode_pck_without_tab_and_overflow_is_safe(red_palette):
         bytes([0, 1, 1, 1, 1, 1, 1]), None, red_palette, 2, 2
     )
     assert len(frames) == 1
+    assert frames[0].size == (2, 2)
     assert frames[0].getpixel((1, 1)) == RED
 
 
@@ -147,6 +148,18 @@ def test_decode_scr(red_palette):
     assert img.getpixel((1, 0)) == RED
     assert img.getpixel((0, 1)) == RED
     assert img.getpixel((0, 0)) == CLEAR
+
+
+def test_decode_scr_opaque_index_zero(red_palette):
+    img = pd.decode_scr_bytes(
+        bytes([0, 1, 0, 1]),
+        red_palette,
+        width=2,
+        height=2,
+        transparent_index_zero=False,
+    )
+    assert img.getpixel((0, 0)) == (0, 0, 0, 255)
+    assert img.getpixel((1, 0)) == RED
 
 
 # --- SOLDIER.DAT / BASE.DAT ---------------------------------------------------
@@ -288,6 +301,18 @@ def test_extractor_invalidates_stale_cache_on_source_change(fake_game_dir, tmp_p
     os.utime(pal_path, (new_cached_mtime + 10, new_cached_mtime + 10))
 
     assert ex.get_basebit_sprite(0).getpixel((0, 0)) == (0, 0, 252, 255)
+
+    # Update only BASEBITS.TAB so frame 0 points to color 1 (RED) and bump TAB mtime.
+    tab_path = fake_game_dir / "geograph" / "basebits.tab"
+    frame0_data = bytes([0, 2, 0xFF])
+    frame1_data = bytes([0, 1, 0xFF])
+    pck_path.write_bytes(frame0_data + frame1_data)
+    png_mtime = cached_png.stat().st_mtime
+    os.utime(pck_path, (png_mtime - 10, png_mtime - 10))
+    tab_path.write_bytes(struct.pack("<HH", len(frame0_data), 0))
+    os.utime(tab_path, (png_mtime + 10, png_mtime + 10))
+
+    assert ex.get_basebit_sprite(0).getpixel((0, 0)) == RED
 
 
 def test_extractor_missing_files(tmp_path):
