@@ -745,3 +745,86 @@ def test_vanilla_extractor_reinitializes_when_base_path_changes(tmp_path):
     assert img_b is not None
     assert img_b.getpixel((0, 0)) == (0, 0, 252, 255)
     assert rm.vanilla_extractor is not ext_a
+
+
+def test_archive_sprite_malformed_tab_or_palette_returns_none(tmp_path):
+    """Truncated TAB or PALETTES.DAT logs warning and returns None safely."""
+    ufo_dir = _make_synthetic_basebits_ufo(tmp_path)
+    (ufo_dir / "GEOGRAPH" / "BASEBITS.TAB").write_bytes(b"\x00\x01\x02")
+
+    dm = MagicMock()
+    dm.base_path = str(tmp_path)
+    dm.master = "xcom1"
+    dm.extraSprites = {}
+
+    rm = ResourceManager(dm, cache_dir=tmp_path / "cache")
+    assert rm.get_basebit_sprite(0, ctk_image=False) is None
+
+    (ufo_dir / "GEODATA" / "PALETTES.DAT").write_bytes(b"\x00" * 10)
+    rm.reset()
+    assert rm.get_basebit_sprite(0, ctk_image=False) is None
+
+
+def test_get_soldier_sprite_partial_mod_frame_composes_with_vanilla(tmp_path):
+    """Per-frame mod overrides compose alongside remaining frames from vanilla PCK."""
+    ufo_dir = _make_synthetic_basebits_ufo(tmp_path)
+    (ufo_dir / "UNITS").mkdir(parents=True, exist_ok=True)
+
+    pal_path = ufo_dir / "GEODATA" / "PALETTES.DAT"
+    pal_bytes = bytearray(pal_path.read_bytes())
+    bat_off = pd.PALETTE_BATTLESCAPE * pd.PALETTE_RECORD_SIZE
+    pal_bytes[bat_off + 96 * 3 : bat_off + 96 * 3 + 3] = bytes([63, 0, 0])
+    pal_path.write_bytes(bytes(pal_bytes))
+
+    pck_buf = bytearray()
+    offsets: list[int] = []
+    for idx in range(275):
+        offsets.append(len(pck_buf))
+        if idx == 3:
+            pck_buf.extend(bytes([0, 96, 0xFF]))  # face red at (0, 0)
+        elif idx == 19:
+            pck_buf.extend(bytes([0, 0xFE, 2, 7, 0xFF]))  # legs gray at (2, 0)
+        elif idx == 35:
+            pck_buf.extend(bytes([0, 0xFE, 3, 2, 0xFF]))  # green torso at (3, 0)
+        else:
+            pck_buf.extend(bytes([0, 0xFF]))
+
+    (ufo_dir / "UNITS" / "XCOM_0.PCK").write_bytes(bytes(pck_buf))
+    (ufo_dir / "UNITS" / "XCOM_0.TAB").write_bytes(
+        struct.pack(f"<{len(offsets)}H", *offsets)
+    )
+
+    mod_dir = tmp_path / "mod"
+    mod_dir.mkdir()
+    torso_img = Image.new("RGBA", (32, 40), (0, 0, 0, 0))
+    torso_img.putpixel((3, 0), (255, 0, 255, 255))
+    torso_img.save(mod_dir / "custom_torso.png")
+
+    dm = MagicMock()
+    dm.base_path = str(tmp_path)
+    dm.master = "xcom1"
+    dm.extraSprites = {
+        "XCOM_0.PCK": {
+            "subX": 32,
+            "subY": 40,
+            "_source_dir": str(mod_dir),
+            "_file_sources": {35: str(mod_dir)},
+            "files": {35: "custom_torso.png"},
+        }
+    }
+    dm.armors = {
+        "STR_NONE_UC": {
+            "spriteSheet": "XCOM_0.PCK",
+            "spriteFaceGroup": 6,
+            "spriteFaceColor": [96, 96],
+        }
+    }
+
+    rm = ResourceManager(dm, cache_dir=tmp_path / "cache")
+    img = rm.get_soldier_sprite(
+        MagicMock(armor="STR_NONE_UC", gender=0, look=0), ctk_image=False
+    )
+    assert img is not None
+    assert img.getpixel((0, 0)) == (252, 0, 0, 255)  # vanilla face preserved
+    assert img.getpixel((2, 0)) == (40, 40, 40, 255)  # vanilla legs preserved
+    assert img.getpixel((3, 0)) == (255, 0, 255, 255)  # mod torso override applied

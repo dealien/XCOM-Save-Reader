@@ -21,8 +21,10 @@ Manual check against a real game install::
 from __future__ import annotations
 
 import argparse
+import hashlib
 import logging
 import os
+import stat
 import struct
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -552,17 +554,49 @@ class VanillaAssetExtractor:
         self.game_dir = Path(game_dir)
         self.cache_dir = Path(cache_dir)
         self._ensure_secure_cache_dir()
+        self._game_dir_hash = hashlib.sha256(
+            str(self.game_dir.resolve()).encode("utf-8")
+        ).hexdigest()[:12]
         self._palettes: list[list[RGBA]] | None = None
-        self._archive_cache: dict[tuple[str, int], list[Image.Image]] = {}
-        self._raw_unit_cache: dict[str, tuple[bytes, list[int]]] = {}
+        self._palettes_mtime: float | None = None
+        self._archive_cache: dict[
+            tuple[str, int], tuple[tuple[float, float | None, float], list[Image.Image]]
+        ] = {}
+        self._raw_unit_cache: dict[
+            str, tuple[tuple[float, float | None], bytes, list[int]]
+        ] = {}
         self._resolved_path_cache: dict[str, Path] = {}
 
     def _ensure_secure_cache_dir(self) -> None:
+        if self.cache_dir.is_symlink() or (
+            self.cache_dir.exists() and not self.cache_dir.is_dir()
+        ):
+            raise PermissionError(f"Unsafe cache directory path: {self.cache_dir}")
         self.cache_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        try:
-            os.chmod(self.cache_dir, 0o700)
-        except OSError:
-            logger.debug("Could not chmod cache directory %s", self.cache_dir)
+        st = os.lstat(self.cache_dir)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise PermissionError(f"Unsafe cache directory path: {self.cache_dir}")
+        getuid = getattr(os, "getuid", None)
+        if getuid is not None:
+            if st.st_uid != getuid():
+                raise PermissionError(
+                    f"Cache directory {self.cache_dir} is not owned by current user"
+                )
+            try:
+                os.chmod(self.cache_dir, 0o700)
+            except OSError as e:
+                raise PermissionError(
+                    f"Could not secure cache directory {self.cache_dir}"
+                ) from e
+            if (os.lstat(self.cache_dir).st_mode & 0o777) != 0o700:
+                raise PermissionError(
+                    f"Cache directory {self.cache_dir} permissions are not 0o700"
+                )
+        else:
+            try:
+                os.chmod(self.cache_dir, 0o700)
+            except OSError:
+                logger.debug("Could not chmod cache directory %s", self.cache_dir)
 
     def _resolve_case_insensitive(self, relative_path: str) -> Path | None:
         """Find a file in ``game_dir`` regardless of DOS upper/lowercase naming."""
@@ -593,13 +627,15 @@ class VanillaAssetExtractor:
 
     def get_palette(self, palette_index: int = PALETTE_BASESCAPE) -> list[RGBA]:
         """Return the requested 256-color RGBA palette from ``GEODATA/PALETTES.DAT``."""
-        if self._palettes is None:
-            pal_path = self._resolve_case_insensitive("GEODATA/PALETTES.DAT")
-            if pal_path is None:
-                raise FileNotFoundError(
-                    f"Could not find GEODATA/PALETTES.DAT in {self.game_dir}"
-                )
+        pal_path = self._resolve_case_insensitive("GEODATA/PALETTES.DAT")
+        if pal_path is None:
+            raise FileNotFoundError(
+                f"Could not find GEODATA/PALETTES.DAT in {self.game_dir}"
+            )
+        pal_mtime = pal_path.stat().st_mtime
+        if self._palettes is None or self._palettes_mtime != pal_mtime:
             self._palettes = load_palettes_dat(pal_path)
+            self._palettes_mtime = pal_mtime
 
         if not (0 <= palette_index < len(self._palettes)):
             raise IndexError(
@@ -618,19 +654,27 @@ class VanillaAssetExtractor:
         offset_size: int = 2,
     ) -> list[Image.Image]:
         cache_key = (pck_rel_path.upper(), palette_index)
-        if cache_key not in self._archive_cache:
-            pck_path = self._resolve_case_insensitive(pck_rel_path)
-            if pck_path is None:
-                raise FileNotFoundError(f"Missing PCK archive: {pck_rel_path}")
-            tab_bytes: bytes | None = None
-            if tab_rel_path is not None:
-                tab_path = self._resolve_case_insensitive(tab_rel_path)
-                if tab_path is None:
-                    raise FileNotFoundError(f"Missing TAB index: {tab_rel_path}")
-                tab_bytes = tab_path.read_bytes()
+        pck_path = self._resolve_case_insensitive(pck_rel_path)
+        if pck_path is None:
+            raise FileNotFoundError(f"Missing PCK archive: {pck_rel_path}")
+        pck_mtime = pck_path.stat().st_mtime
 
-            palette = self.get_palette(palette_index)
-            self._archive_cache[cache_key] = decode_pck_archive(
+        tab_path: Path | None = None
+        tab_mtime: float | None = None
+        if tab_rel_path is not None:
+            tab_path = self._resolve_case_insensitive(tab_rel_path)
+            if tab_path is None:
+                raise FileNotFoundError(f"Missing TAB index: {tab_rel_path}")
+            tab_mtime = tab_path.stat().st_mtime
+
+        palette = self.get_palette(palette_index)
+        pal_mtime = self._palettes_mtime if self._palettes_mtime is not None else 0.0
+        source_sig = (pck_mtime, tab_mtime, pal_mtime)
+
+        cached = self._archive_cache.get(cache_key)
+        if cached is None or cached[0] != source_sig:
+            tab_bytes = tab_path.read_bytes() if tab_path is not None else None
+            frames = decode_pck_archive(
                 pck_data=pck_path.read_bytes(),
                 tab_data=tab_bytes,
                 palette=palette,
@@ -638,7 +682,8 @@ class VanillaAssetExtractor:
                 height=height,
                 offset_size=offset_size,
             )
-        return self._archive_cache[cache_key]
+            self._archive_cache[cache_key] = (source_sig, frames)
+        return self._archive_cache[cache_key][1]
 
     def get_cached_sprite_path(
         self,
@@ -648,7 +693,11 @@ class VanillaAssetExtractor:
     ) -> Path:
         """Return the deterministic cached PNG path for a decoded vanilla sprite."""
         safe_name = archive_name.replace("/", "_").replace("\\", "_").replace(".", "_")
-        return self.cache_dir / f"{safe_name}_pal{palette_index}_{sprite_index:04d}.png"
+        filename = (
+            f"{self._game_dir_hash}_{safe_name}_pal{palette_index}_"
+            f"{sprite_index:04d}.png"
+        )
+        return self.cache_dir / filename
 
     def _is_cache_fresh(
         self,
@@ -657,7 +706,7 @@ class VanillaAssetExtractor:
         tab_rel_path: str | None = None,
     ) -> bool:
         """Return True if cached PNG exists and is no older than its source files."""
-        if not cached_path.is_file():
+        if cached_path.is_symlink() or not cached_path.is_file():
             return False
 
         cached_mtime = cached_path.stat().st_mtime
@@ -687,15 +736,6 @@ class VanillaAssetExtractor:
         if self._is_cache_fresh(cached_path, pck_rel_path, tab_rel_path):
             return Image.open(cached_path).convert("RGBA")
 
-        if cached_path.is_file():
-            self._archive_cache.pop((pck_rel_path.upper(), palette_index), None)
-            pal_path = self._resolve_case_insensitive("GEODATA/PALETTES.DAT")
-            if (
-                pal_path is not None
-                and pal_path.stat().st_mtime > cached_path.stat().st_mtime
-            ):
-                self._palettes = None
-
         frames = self._load_archive(
             pck_rel_path=pck_rel_path,
             tab_rel_path=tab_rel_path,
@@ -710,6 +750,10 @@ class VanillaAssetExtractor:
                 f"(0..{len(frames) - 1})"
             )
         img = frames[sprite_index]
+        if cached_path.is_symlink():
+            raise PermissionError(
+                f"Refusing to write to symlink cache path: {cached_path}"
+            )
         img.save(cached_path, format="PNG")
         return img
 
@@ -754,12 +798,17 @@ class VanillaAssetExtractor:
     ) -> dict[int, Image.Image]:
         """Decode selected frames from a ``UNITS/*.PCK`` sprite archive."""
         cache_key = pck_name.upper()
-        if cache_key not in self._raw_unit_cache:
-            pck_path = self._resolve_case_insensitive(f"UNITS/{pck_name}")
-            if pck_path is None:
-                raise FileNotFoundError(f"Missing unit PCK archive: UNITS/{pck_name}")
-            stem = Path(pck_name).stem
-            tab_path = self._resolve_case_insensitive(f"UNITS/{stem}.TAB")
+        pck_path = self._resolve_case_insensitive(f"UNITS/{pck_name}")
+        if pck_path is None:
+            raise FileNotFoundError(f"Missing unit PCK archive: UNITS/{pck_name}")
+        pck_mtime = pck_path.stat().st_mtime
+        stem = Path(pck_name).stem
+        tab_path = self._resolve_case_insensitive(f"UNITS/{stem}.TAB")
+        tab_mtime = tab_path.stat().st_mtime if tab_path is not None else None
+        unit_sig = (pck_mtime, tab_mtime)
+
+        cached_unit = self._raw_unit_cache.get(cache_key)
+        if cached_unit is None or cached_unit[0] != unit_sig:
             pck_bytes = pck_path.read_bytes()
             if tab_path is None:
                 offsets = [0]
@@ -774,9 +823,9 @@ class VanillaAssetExtractor:
                     )
                 ):
                     offsets = parse_tab_bytes(tab_bytes, offset_size=4)
-            self._raw_unit_cache[cache_key] = (pck_bytes, offsets)
+            self._raw_unit_cache[cache_key] = (unit_sig, pck_bytes, offsets)
 
-        pck_bytes, offsets = self._raw_unit_cache[cache_key]
+        _sig, pck_bytes, offsets = self._raw_unit_cache[cache_key]
         active_palette = (
             list(palette)
             if palette is not None

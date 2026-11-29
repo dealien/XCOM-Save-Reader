@@ -71,10 +71,14 @@ class ResourceManager:
     ) -> None:
         self.data_manager = data_manager
         self.image_cache: dict[str, Any] = {}
+        getuid = getattr(os, "getuid", None)
+        default_dir_name = (
+            f"xcom-save-reader-{getuid()}" if getuid is not None else "xcom-save-reader"
+        )
         self.cache_dir = (
             Path(cache_dir)
             if cache_dir is not None
-            else Path(tempfile.gettempdir()) / "xcom-save-reader" / "sprite_cache"
+            else Path(tempfile.gettempdir()) / default_dir_name / "sprite_cache"
         )
         self.vanilla_extractor = vanilla_extractor
         self._injected_extractor = vanilla_extractor is not None
@@ -369,7 +373,7 @@ class ResourceManager:
                 result = self._format_image(pil_img, size=size, ctk_image=ctk_image)
                 self.image_cache[cache_key] = result
                 return result
-            except (IndexError, FileNotFoundError) as e:
+            except (IndexError, FileNotFoundError, ValueError) as e:
                 logger.warning(
                     "Failed to load vanilla %s sprite %s: %s", cache_prefix, index, e
                 )
@@ -843,7 +847,7 @@ class ResourceManager:
             img.putpalette(new_pal)
         return img.convert("RGBA")
 
-    def _compose_mod_unit_sheet(
+    def _load_mod_unit_frames(
         self,
         sprite_sheet: str,
         frame_indices: list[int],
@@ -851,73 +855,95 @@ class ResourceManager:
         face_color: int | None,
         hair_group: int | None,
         hair_color: int | None,
-    ) -> Image.Image | None:
-        """Slice and composite unit frames from a mod extraSprites sheet."""
+    ) -> tuple[dict[int, Image.Image], tuple[int, int], Image.Image | None]:
+        """Load requested unit frames from mod extraSprites (including partials)."""
+        default_size = (BASE_TILE_WIDTH, BASE_TILE_HEIGHT)
         extra_sprites = (
             getattr(self.data_manager, "extraSprites", {}) if self.data_manager else {}
         )
         if sprite_sheet not in extra_sprites:
-            return None
+            return {}, default_size, None
 
         sprite_def = extra_sprites[sprite_sheet]
         files = sprite_def.get("files", {})
         if not isinstance(files, dict) or not files:
-            return None
-
-        key = 0 if 0 in files else ("0" if "0" in files else next(iter(files.keys())))
-        rel_path = files[key]
-        file_sources = sprite_def.get("_file_sources", {})
-        source_dir = (
-            (
-                file_sources.get(key)
-                or file_sources.get(str(key))
-                or sprite_def.get("_source_dir", "")
-            )
-            if isinstance(file_sources, dict)
-            else sprite_def.get("_source_dir", "")
-        )
-        if not source_dir:
-            return None
-
-        resolved = os.path.realpath(os.path.join(source_dir, rel_path))
-        root = os.path.realpath(source_dir)
-        if not _is_path_within(root, resolved) or not os.path.exists(resolved):
-            return None
+            return {}, default_size, None
 
         try:
-            sub_x = int(sprite_def.get("subX", BASE_TILE_WIDTH) or BASE_TILE_WIDTH)
-            sub_y = int(sprite_def.get("subY", BASE_TILE_HEIGHT) or BASE_TILE_HEIGHT)
+            sub_x = max(
+                1, int(sprite_def.get("subX", BASE_TILE_WIDTH) or BASE_TILE_WIDTH)
+            )
+            sub_y = max(
+                1, int(sprite_def.get("subY", BASE_TILE_HEIGHT) or BASE_TILE_HEIGHT)
+            )
         except ValueError, TypeError:
             sub_x, sub_y = BASE_TILE_WIDTH, BASE_TILE_HEIGHT
 
-        try:
-            with Image.open(resolved) as raw_sheet:
-                raw_sheet.load()
-                sheet_rgba = self._recolor_paletted_sheet(
-                    raw_sheet, face_group, face_color, hair_group, hair_color
+        parsed_entries: list[tuple[int, int | str, str]] = []
+        for orig_key, rel_path in files.items():
+            if not isinstance(rel_path, str):
+                continue
+            try:
+                start_idx = int(orig_key)
+            except ValueError, TypeError:
+                continue
+            parsed_entries.append((start_idx, orig_key, rel_path))
+        parsed_entries.sort(key=lambda entry: entry[0])
+
+        file_sources = sprite_def.get("_file_sources", {})
+        mod_frames: dict[int, Image.Image] = {}
+        mod_fallback: Image.Image | None = None
+
+        for start_idx, orig_key, rel_path in parsed_entries:
+            source_dir = (
+                (
+                    file_sources.get(orig_key)
+                    or file_sources.get(str(orig_key))
+                    or sprite_def.get("_source_dir", "")
                 )
-        except Exception as e:
-            logger.warning("Failed to load unit sprite sheet %s: %s", resolved, e)
-            return None
-
-        cols = max(1, sheet_rgba.width // sub_x)
-        rows = max(1, sheet_rgba.height // sub_y)
-        total_frames = cols * rows
-        if total_frames <= 0:
-            return None
-
-        selected = list(frame_indices)
-        if any(idx < 0 or idx >= total_frames for idx in selected):
-            selected = [3] if total_frames > 3 else [0]
-
-        canvas = Image.new("RGBA", (sub_x, sub_y), (0, 0, 0, 0))
-        for idx in selected:
-            col, row = idx % cols, idx // cols
-            cell = sheet_rgba.crop(
-                (col * sub_x, row * sub_y, (col + 1) * sub_x, (row + 1) * sub_y)
+                if isinstance(file_sources, dict)
+                else sprite_def.get("_source_dir", "")
             )
-            canvas.alpha_composite(cell)
-        return canvas
+            if not source_dir:
+                continue
+
+            resolved = os.path.realpath(os.path.join(source_dir, rel_path))
+            root = os.path.realpath(source_dir)
+            if not _is_path_within(root, resolved) or not os.path.exists(resolved):
+                continue
+
+            try:
+                with Image.open(resolved) as raw_sheet:
+                    raw_sheet.load()
+                    sheet_rgba = self._recolor_paletted_sheet(
+                        raw_sheet, face_group, face_color, hair_group, hair_color
+                    )
+            except Exception as e:
+                logger.warning("Failed to load unit sprite sheet %s: %s", resolved, e)
+                continue
+
+            cols = max(1, sheet_rgba.width // sub_x)
+            rows = max(1, sheet_rgba.height // sub_y)
+            total_frames = cols * rows
+            if total_frames <= 0:
+                continue
+
+            for idx in frame_indices:
+                local_idx = idx - start_idx
+                if 0 <= local_idx < total_frames:
+                    col, row = local_idx % cols, local_idx // cols
+                    mod_frames[idx] = sheet_rgba.crop(
+                        (col * sub_x, row * sub_y, (col + 1) * sub_x, (row + 1) * sub_y)
+                    )
+
+            if start_idx == 0 and mod_fallback is None:
+                fb_idx = 3 if total_frames > 3 else 0
+                col, row = fb_idx % cols, fb_idx // cols
+                mod_fallback = sheet_rgba.crop(
+                    (col * sub_x, row * sub_y, (col + 1) * sub_x, (row + 1) * sub_y)
+                )
+
+        return mod_frames, (sub_x, sub_y), mod_fallback
 
     @overload
     def get_soldier_sprite(
@@ -987,7 +1013,7 @@ class ResourceManager:
         else:
             frame_indices = [3]
 
-        canvas = self._compose_mod_unit_sheet(
+        mod_frames, (frame_w, frame_h), mod_fallback = self._load_mod_unit_frames(
             sprite_sheet,
             frame_indices,
             face_group,
@@ -996,40 +1022,57 @@ class ResourceManager:
             hair_color,
         )
 
-        if canvas is None:
-            extractor = self._get_vanilla_extractor()
-            if extractor is not None:
-                try:
-                    base_pal = extractor.get_palette(PALETTE_BATTLESCAPE)
-                    pal = recolor_palette(
-                        base_pal, face_group, face_color, source_palette=base_pal
-                    )
-                    pal = recolor_palette(
-                        pal, hair_group, hair_color, source_palette=base_pal
-                    )
-                    frames = extractor.decode_unit_frames(
-                        sprite_sheet, frame_indices, palette=pal
-                    )
-                    if any(idx not in frames for idx in frame_indices):
-                        frames = extractor.decode_unit_frames(
-                            sprite_sheet, [3, 0], palette=pal
-                        )
-                        order = [3] if 3 in frames else ([0] if 0 in frames else [])
-                    else:
-                        order = frame_indices
+        missing = [idx for idx in frame_indices if idx not in mod_frames]
+        vanilla_frames: dict[int, Image.Image] = {}
+        pal: list[tuple[int, int, int, int]] | None = None
+        extractor = self._get_vanilla_extractor() if missing else None
 
-                    if order:
-                        canvas = Image.new(
-                            "RGBA",
-                            (BASE_TILE_WIDTH, BASE_TILE_HEIGHT),
-                            (0, 0, 0, 0),
-                        )
-                        for idx in order:
-                            canvas.alpha_composite(frames[idx])
-                except (FileNotFoundError, IndexError, ValueError) as e:
-                    logger.warning(
-                        "Failed to decode unit sprite %s: %s", sprite_sheet, e
-                    )
+        if extractor is not None and missing:
+            try:
+                base_pal = extractor.get_palette(PALETTE_BATTLESCAPE)
+                pal = recolor_palette(
+                    base_pal, face_group, face_color, source_palette=base_pal
+                )
+                pal = recolor_palette(
+                    pal, hair_group, hair_color, source_palette=base_pal
+                )
+                vanilla_frames = extractor.decode_unit_frames(
+                    sprite_sheet, missing, palette=pal
+                )
+            except (FileNotFoundError, IndexError, ValueError) as e:
+                logger.warning("Failed to decode unit sprite %s: %s", sprite_sheet, e)
+
+        combined_frames = {**vanilla_frames, **mod_frames}
+        canvas: Image.Image | None = None
+
+        if all(idx in combined_frames for idx in frame_indices):
+            canvas = Image.new("RGBA", (frame_w, frame_h), (0, 0, 0, 0))
+            for idx in frame_indices:
+                canvas.alpha_composite(combined_frames[idx])
+        elif not mod_frames and extractor is not None and pal is not None:
+            try:
+                fallback_frames = extractor.decode_unit_frames(
+                    sprite_sheet, [3, 0], palette=pal
+                )
+                fallback_order = (
+                    [3]
+                    if 3 in fallback_frames
+                    else ([0] if 0 in fallback_frames else [])
+                )
+                if fallback_order:
+                    canvas = Image.new("RGBA", (frame_w, frame_h), (0, 0, 0, 0))
+                    for idx in fallback_order:
+                        canvas.alpha_composite(fallback_frames[idx])
+            except (FileNotFoundError, IndexError, ValueError) as e:
+                logger.warning("Failed to decode unit sprite %s: %s", sprite_sheet, e)
+        elif combined_frames:
+            canvas = Image.new("RGBA", (frame_w, frame_h), (0, 0, 0, 0))
+            for idx in frame_indices:
+                if idx in combined_frames:
+                    canvas.alpha_composite(combined_frames[idx])
+        elif mod_fallback is not None:
+            canvas = Image.new("RGBA", (frame_w, frame_h), (0, 0, 0, 0))
+            canvas.alpha_composite(mod_fallback)
 
         if canvas is None:
             return None

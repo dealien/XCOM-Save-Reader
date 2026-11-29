@@ -315,6 +315,137 @@ def test_extractor_invalidates_stale_cache_on_source_change(fake_game_dir, tmp_p
     assert ex.get_basebit_sprite(0).getpixel((0, 0)) == RED
 
 
+def test_extractor_in_memory_cache_invalidates_for_uncached_frame(tmp_path):
+    """In-memory archive and palette caches invalidate even for uncached frames."""
+    pal = bytearray(pd.PALETTE_RECORD_SIZE * 5)
+    for i in range(5):
+        off = i * pd.PALETTE_RECORD_SIZE
+        pal[off + 3 : off + 6] = bytes([63, 0, 0])  # index 1 = red
+        pal[off + 6 : off + 9] = bytes([0, 63, 0])  # index 2 = green
+    (tmp_path / "GEODATA").mkdir()
+    pal_path = tmp_path / "GEODATA" / "PALETTES.DAT"
+    pal_path.write_bytes(bytes(pal))
+
+    frame_r = bytes([0, 1, 0xFF])
+    (tmp_path / "GEOGRAPH").mkdir()
+    pck_path = tmp_path / "GEOGRAPH" / "BASEBITS.PCK"
+    tab_path = tmp_path / "GEOGRAPH" / "BASEBITS.TAB"
+    pck_path.write_bytes(frame_r * 3)
+    tab_path.write_bytes(struct.pack("<HHH", 0, len(frame_r), len(frame_r) * 2))
+
+    ex = pd.VanillaAssetExtractor(tmp_path, tmp_path / "cache")
+    # Populate frame 0 only (frames 1 and 2 have no PNGs on disk yet).
+    assert ex.get_basebit_sprite(0).getpixel((0, 0)) == RED
+    t0 = ex.get_cached_sprite_path("GEOGRAPH/BASEBITS.PCK", 0, 1).stat().st_mtime
+
+    # Change PCK so all 3 frames draw index 2 (green) and request uncached frame 1.
+    frame_g = bytes([0, 2, 0xFF])
+    pck_path.write_bytes(frame_g * 3)
+    os.utime(pck_path, (t0 + 10, t0 + 10))
+    assert ex.get_basebit_sprite(1).getpixel((0, 0)) == (0, 252, 0, 255)
+
+    # Change PALETTES.DAT so index 2 becomes blue and request uncached frame 2.
+    t1 = ex.get_cached_sprite_path("GEOGRAPH/BASEBITS.PCK", 1, 1).stat().st_mtime
+    for i in range(5):
+        off = i * pd.PALETTE_RECORD_SIZE
+        pal[off + 6 : off + 9] = bytes([0, 0, 63])
+    pal_path.write_bytes(bytes(pal))
+    os.utime(pal_path, (t1 + 10, t1 + 10))
+    assert ex.get_basebit_sprite(2).getpixel((0, 0)) == (0, 0, 252, 255)
+
+
+def test_extractor_namespaces_cache_by_game_dir(tmp_path):
+    """Sharing one cache_dir across two game_dirs does not leak older installs."""
+
+    def _build_game(root: Path, rgb: tuple[int, int, int], mtime: float) -> None:
+        pal = bytearray(pd.PALETTE_RECORD_SIZE * 5)
+        for i in range(5):
+            off = i * pd.PALETTE_RECORD_SIZE
+            pal[off + 3 : off + 6] = bytes(rgb)
+        (root / "GEODATA").mkdir(parents=True)
+        pal_p = root / "GEODATA" / "PALETTES.DAT"
+        pal_p.write_bytes(bytes(pal))
+        frame = bytes([0, 1, 0xFF])
+        (root / "GEOGRAPH").mkdir(parents=True)
+        pck_p = root / "GEOGRAPH" / "BASEBITS.PCK"
+        tab_p = root / "GEOGRAPH" / "BASEBITS.TAB"
+        pck_p.write_bytes(frame)
+        tab_p.write_bytes(struct.pack("<H", 0))
+        for p in (pal_p, pck_p, tab_p):
+            os.utime(p, (mtime, mtime))
+
+    shared_cache = tmp_path / "shared_cache"
+    now = 1_700_000_100.0
+    game_a = tmp_path / "game_a"
+    game_b = tmp_path / "game_b"
+    _build_game(game_a, (63, 0, 0), now)
+    _build_game(game_b, (0, 63, 0), now - 500)
+
+    ex_a = pd.VanillaAssetExtractor(game_a, shared_cache)
+    ex_b = pd.VanillaAssetExtractor(game_b, shared_cache)
+    assert ex_a.get_basebit_sprite(0).getpixel((0, 0)) == (252, 0, 0, 255)
+    assert ex_b.get_basebit_sprite(0).getpixel((0, 0)) == (0, 252, 0, 255)
+
+
+def test_extractor_cache_security_checks(fake_game_dir, tmp_path, monkeypatch):
+    """Extractor rejects untrusted ownership, chmod failures, and symlinks."""
+    import stat as stat_mod
+    from types import SimpleNamespace
+
+    # POSIX wrong-owner cache directory must fail closed.
+    foreign_dir = tmp_path / "foreign_cache"
+    foreign_dir.mkdir()
+    monkeypatch.setattr(pd.os, "getuid", lambda: 1000, raising=False)
+    monkeypatch.setattr(
+        pd.os,
+        "lstat",
+        lambda _p: SimpleNamespace(st_mode=stat_mod.S_IFDIR | 0o700, st_uid=999),
+    )
+    with pytest.raises(PermissionError, match="not owned"):
+        pd.VanillaAssetExtractor(fake_game_dir, foreign_dir)
+
+    # POSIX chmod failure must fail closed rather than silently continuing.
+    monkeypatch.setattr(
+        pd.os,
+        "lstat",
+        lambda _p: SimpleNamespace(st_mode=stat_mod.S_IFDIR | 0o700, st_uid=1000),
+    )
+
+    def _fail_chmod(_p, _mode):
+        raise OSError("chmod denied")
+
+    monkeypatch.setattr(pd.os, "chmod", _fail_chmod)
+    with pytest.raises(PermissionError, match="Could not secure"):
+        pd.VanillaAssetExtractor(fake_game_dir, tmp_path / "chmod_fail")
+
+    # Symlink cached_path rejection before img.save().
+    monkeypatch.undo()
+    ex_sym = pd.VanillaAssetExtractor(fake_game_dir, tmp_path / "file_sym_cache")
+    cached_png = ex_sym.get_cached_sprite_path(
+        "GEOGRAPH/BASEBITS.PCK", 0, pd.PALETTE_BASESCAPE
+    )
+    monkeypatch.setattr(
+        Path,
+        "is_symlink",
+        lambda self: self == cached_png,
+    )
+    with pytest.raises(PermissionError, match="symlink cache path"):
+        ex_sym.get_basebit_sprite(0)
+
+    # Symlink cache_dir rejection when supported by OS/privileges.
+    monkeypatch.undo()
+    target = tmp_path / "sym_target"
+    target.mkdir()
+    sym_cache = tmp_path / "sym_cache"
+    try:
+        sym_cache.symlink_to(target, target_is_directory=True)
+    except OSError:
+        sym_cache = None
+    if sym_cache is not None:
+        with pytest.raises(PermissionError, match="Unsafe cache directory"):
+            pd.VanillaAssetExtractor(fake_game_dir, sym_cache)
+
+
 def test_extractor_missing_files(tmp_path):
     ex = pd.VanillaAssetExtractor(tmp_path / "nothing", tmp_path / "cache")
     with pytest.raises(FileNotFoundError):
