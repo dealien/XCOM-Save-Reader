@@ -19,7 +19,9 @@ class _DuplicateAnchorSafeLoader(yaml.SafeLoader):
             event = self.get_event()
             anchor = event.anchor
             if anchor not in self.anchors:
-                raise yaml.composer.ComposerError(
+                from yaml.composer import ComposerError
+
+                raise ComposerError(
                     None,
                     None,
                     f"found undefined alias {anchor!r}",

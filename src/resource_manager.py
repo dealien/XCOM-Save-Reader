@@ -7,7 +7,7 @@ import shutil
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, overload
 
 import customtkinter as ctk
 from PIL import Image, ImageDraw
@@ -274,6 +274,34 @@ class ResourceManager:
             logger.error(f"Failed to load sprite {resolved}: {e}")
             return None
 
+    @overload
+    def get_sprite(
+        self,
+        sprite_type: str,
+        index: int = 0,
+        ctk_image: Literal[True] = True,
+        size: tuple[int, int] | None = None,
+    ) -> ctk.CTkImage | None: ...
+
+    @overload
+    def get_sprite(
+        self,
+        sprite_type: str,
+        index: int,
+        ctk_image: Literal[False],
+        size: tuple[int, int] | None = None,
+    ) -> Image.Image | None: ...
+
+    @overload
+    def get_sprite(
+        self,
+        sprite_type: str,
+        index: int = 0,
+        *,
+        ctk_image: Literal[False],
+        size: tuple[int, int] | None = None,
+    ) -> Image.Image | None: ...
+
     def get_sprite(
         self,
         sprite_type: str,
@@ -348,6 +376,22 @@ class ResourceManager:
 
         return None
 
+    @overload
+    def get_basebit_sprite(
+        self,
+        index: int,
+        ctk_image: Literal[True] = True,
+        size: tuple[int, int] | None = None,
+    ) -> ctk.CTkImage | None: ...
+
+    @overload
+    def get_basebit_sprite(
+        self,
+        index: int,
+        ctk_image: Literal[False],
+        size: tuple[int, int] | None = None,
+    ) -> Image.Image | None: ...
+
     def get_basebit_sprite(
         self,
         index: int,
@@ -364,6 +408,22 @@ class ResourceManager:
             size=size,
         )
 
+    @overload
+    def get_bigob_sprite(
+        self,
+        index: int,
+        ctk_image: Literal[True] = True,
+        size: tuple[int, int] | None = None,
+    ) -> ctk.CTkImage | None: ...
+
+    @overload
+    def get_bigob_sprite(
+        self,
+        index: int,
+        ctk_image: Literal[False],
+        size: tuple[int, int] | None = None,
+    ) -> Image.Image | None: ...
+
     def get_bigob_sprite(
         self,
         index: int,
@@ -379,6 +439,22 @@ class ResourceManager:
             ctk_image=ctk_image,
             size=size,
         )
+
+    @overload
+    def get_smoke_sprite(
+        self,
+        index: int,
+        ctk_image: Literal[True] = True,
+        size: tuple[int, int] | None = None,
+    ) -> ctk.CTkImage | None: ...
+
+    @overload
+    def get_smoke_sprite(
+        self,
+        index: int,
+        ctk_image: Literal[False],
+        size: tuple[int, int] | None = None,
+    ) -> Image.Image | None: ...
 
     def get_smoke_sprite(
         self,
@@ -427,6 +503,22 @@ class ResourceManager:
 
         return None
 
+    @overload
+    def get_facility_sprite(
+        self,
+        facility_type: str | dict[str, Any],
+        ctk_image: Literal[True] = True,
+        size: tuple[int, int] | None = None,
+    ) -> ctk.CTkImage | None: ...
+
+    @overload
+    def get_facility_sprite(
+        self,
+        facility_type: str | dict[str, Any],
+        ctk_image: Literal[False],
+        size: tuple[int, int] | None = None,
+    ) -> Image.Image | None: ...
+
     def get_facility_sprite(
         self,
         facility_type: str | dict[str, Any],
@@ -442,6 +534,22 @@ class ResourceManager:
             ctk_image=ctk_image,
             size=size,
         )
+
+    @overload
+    def get_item_sprite(
+        self,
+        item_type: str | dict[str, Any],
+        ctk_image: Literal[True] = True,
+        size: tuple[int, int] | None = None,
+    ) -> ctk.CTkImage | None: ...
+
+    @overload
+    def get_item_sprite(
+        self,
+        item_type: str | dict[str, Any],
+        ctk_image: Literal[False],
+        size: tuple[int, int] | None = None,
+    ) -> Image.Image | None: ...
 
     def get_item_sprite(
         self,
@@ -459,6 +567,22 @@ class ResourceManager:
             size=size,
         )
 
+    @overload
+    def get_craft_sprite(
+        self,
+        craft_type: str | dict[str, Any],
+        ctk_image: Literal[True] = True,
+        size: tuple[int, int] | None = None,
+    ) -> ctk.CTkImage | None: ...
+
+    @overload
+    def get_craft_sprite(
+        self,
+        craft_type: str | dict[str, Any],
+        ctk_image: Literal[False],
+        size: tuple[int, int] | None = None,
+    ) -> Image.Image | None: ...
+
     def get_craft_sprite(
         self,
         craft_type: str | dict[str, Any],
@@ -475,6 +599,34 @@ class ResourceManager:
             ctk_image=ctk_image,
             size=size,
         )
+
+    @overload
+    def get_rank_sprite(
+        self,
+        rank_index: int,
+        soldier_type: str | None = None,
+        ctk_image: Literal[True] = True,
+        size: tuple[int, int] | None = None,
+    ) -> ctk.CTkImage | None: ...
+
+    @overload
+    def get_rank_sprite(
+        self,
+        rank_index: int,
+        soldier_type: str | None,
+        ctk_image: Literal[False],
+        size: tuple[int, int] | None = None,
+    ) -> Image.Image | None: ...
+
+    @overload
+    def get_rank_sprite(
+        self,
+        rank_index: int,
+        soldier_type: str | None = None,
+        *,
+        ctk_image: Literal[False],
+        size: tuple[int, int] | None = None,
+    ) -> Image.Image | None: ...
 
     def get_rank_sprite(
         self,
@@ -507,6 +659,31 @@ class ResourceManager:
         except ValueError, TypeError:
             logger.warning("Invalid rankSprite value: %s", rank_sprite)
             return None
+
+    @overload
+    def render_base_layout(
+        self,
+        base: Any,
+        scale: int = 2,
+        ctk_image: Literal[True] = True,
+    ) -> ctk.CTkImage | None: ...
+
+    @overload
+    def render_base_layout(
+        self,
+        base: Any,
+        scale: int,
+        ctk_image: Literal[False],
+    ) -> Image.Image | None: ...
+
+    @overload
+    def render_base_layout(
+        self,
+        base: Any,
+        scale: int = 2,
+        *,
+        ctk_image: Literal[False],
+    ) -> Image.Image | None: ...
 
     def render_base_layout(
         self,
@@ -742,6 +919,22 @@ class ResourceManager:
             canvas.alpha_composite(cell)
         return canvas
 
+    @overload
+    def get_soldier_sprite(
+        self,
+        soldier: Any,
+        ctk_image: Literal[False] = False,
+        size: tuple[int, int] | None = (32, 40),
+    ) -> Image.Image | None: ...
+
+    @overload
+    def get_soldier_sprite(
+        self,
+        soldier: Any,
+        ctk_image: Literal[True],
+        size: tuple[int, int] | None = (32, 40),
+    ) -> ctk.CTkImage | None: ...
+
     def get_soldier_sprite(
         self,
         soldier: Any,
@@ -925,25 +1118,19 @@ class ResourceManager:
                 cx += 4
                 continue
             gw, gh = glyph.size
-            tinted = Image.new("RGBA", (gw, gh), (0, 0, 0, 0))
-            shadow = Image.new("RGBA", (gw, gh), (0, 0, 0, 0))
-            src_pixels = (
-                list(glyph.get_flattened_data())
-                if hasattr(glyph, "get_flattened_data")
-                else list(glyph.getdata())
-            )
-            tinted.putdata(
-                [
-                    (
-                        color[0] * r // 255,
-                        color[1] * g // 255,
-                        color[2] * b // 255,
-                        a,
-                    )
-                    for r, g, b, a in src_pixels
-                ]
-            )
-            shadow.putdata([(0, 0, 0, a) for _r, _g, _b, a in src_pixels])
+            raw = glyph.tobytes()
+            tinted_buf = bytearray(len(raw))
+            shadow_buf = bytearray(len(raw))
+            c0, c1, c2 = color
+            for i in range(0, len(raw), 4):
+                a = raw[i + 3]
+                tinted_buf[i] = c0 * raw[i] // 255
+                tinted_buf[i + 1] = c1 * raw[i + 1] // 255
+                tinted_buf[i + 2] = c2 * raw[i + 2] // 255
+                tinted_buf[i + 3] = a
+                shadow_buf[i + 3] = a
+            tinted = Image.frombytes("RGBA", (gw, gh), bytes(tinted_buf))
+            shadow = Image.frombytes("RGBA", (gw, gh), bytes(shadow_buf))
             canvas.alpha_composite(shadow, dest=(cx + 1, 1))
             canvas.alpha_composite(tinted, dest=(cx, 0))
             cx += gw
@@ -953,6 +1140,34 @@ class ResourceManager:
                 (canvas.width * scale, canvas.height * scale), Image.Resampling.NEAREST
             )
         return canvas
+
+    @overload
+    def render_storage_item_tile(
+        self,
+        item_key: str,
+        qty: int,
+        scale: int = 2,
+        ctk_image: Literal[True] = True,
+    ) -> ctk.CTkImage: ...
+
+    @overload
+    def render_storage_item_tile(
+        self,
+        item_key: str,
+        qty: int,
+        scale: int,
+        ctk_image: Literal[False],
+    ) -> Image.Image: ...
+
+    @overload
+    def render_storage_item_tile(
+        self,
+        item_key: str,
+        qty: int,
+        scale: int = 2,
+        *,
+        ctk_image: Literal[False],
+    ) -> Image.Image: ...
 
     def render_storage_item_tile(
         self,
@@ -1054,6 +1269,34 @@ class ResourceManager:
                             occupied[gy + dy][gx + dx] = True
                     return gx, gy
             gy += 1
+
+    @overload
+    def render_storage_grid(
+        self,
+        items: Sequence[tuple[str, int]],
+        grid_cols: int = 16,
+        scale: int = 2,
+        ctk_image: Literal[True] = True,
+    ) -> ctk.CTkImage | None: ...
+
+    @overload
+    def render_storage_grid(
+        self,
+        items: Sequence[tuple[str, int]],
+        grid_cols: int,
+        scale: int,
+        ctk_image: Literal[False],
+    ) -> Image.Image | None: ...
+
+    @overload
+    def render_storage_grid(
+        self,
+        items: Sequence[tuple[str, int]],
+        grid_cols: int = 16,
+        scale: int = 2,
+        *,
+        ctk_image: Literal[False],
+    ) -> Image.Image | None: ...
 
     def render_storage_grid(
         self,
