@@ -28,3 +28,11 @@ ignore = [
 [tool.ruff.lint.isort]
 # Tells isort rules to use a specific import section order if needed
 combine-as-imports = true
+
+[tool.basedpyright]
+pythonVersion = "3.14"
+typeCheckingMode = "standard"
+include = ["src"]
+extraPaths = ["src"]
+exclude = ["reference", ".venv"]
+reportMissingTypeStubs = false

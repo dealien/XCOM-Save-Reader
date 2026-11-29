@@ -141,7 +141,7 @@ class SoldierListView(ctk.CTkFrame):
         # Add event handler for row selection
         self.tree.bind("<<TreeviewSelect>>", self.on_soldier_select)
 
-    def sort_by_column(self, col):
+    def sort_by_column(self, col: str) -> None:
         # Determine sort order
         if self.sort_column == col:
             self.sort_reverse = not self.sort_reverse
@@ -151,7 +151,8 @@ class SoldierListView(ctk.CTkFrame):
 
         # Get data from treeview
         data = [
-            (self.tree.set(child, col), child) for child in self.tree.get_children("")
+            (str(self.tree.set(child, col)), child)
+            for child in self.tree.get_children("")
         ]
 
         # Sort data
