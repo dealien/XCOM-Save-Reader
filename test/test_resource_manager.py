@@ -741,7 +741,10 @@ def test_vanilla_extractor_reinitializes_when_base_path_changes(tmp_path):
     ext_a = rm.vanilla_extractor
 
     dm.base_path = str(tmp_path / "game_b")
+    img_b0 = rm.get_basebit_sprite(0, ctk_image=False)
     img_b = rm.get_basebit_sprite(1, ctk_image=False)
+    assert img_b0 is not None
+    assert img_b0.getpixel((0, 0)) == (0, 0, 252, 255)
     assert img_b is not None
     assert img_b.getpixel((0, 0)) == (0, 0, 252, 255)
     assert rm.vanilla_extractor is not ext_a
@@ -828,3 +831,77 @@ def test_get_soldier_sprite_partial_mod_frame_composes_with_vanilla(tmp_path):
     assert img.getpixel((0, 0)) == (252, 0, 0, 255)  # vanilla face preserved
     assert img.getpixel((2, 0)) == (40, 40, 40, 255)  # vanilla legs preserved
     assert img.getpixel((3, 0)) == (255, 0, 255, 255)  # mod torso override applied
+
+
+def test_mod_archive_sheet_crops_frames_and_falls_back_to_vanilla(tmp_path):
+    """Multi-frame mod archive sheets crop subX/subY cells before vanilla fallback."""
+    _make_synthetic_basebits_ufo(
+        tmp_path, frame_colors={0: 1, 1: 1, 2: 3}
+    )  # frame 2 vanilla = blue
+
+    mod_dir = tmp_path / "mod"
+    mod_dir.mkdir()
+    sheet = Image.new("RGBA", (64, 40), (0, 0, 0, 0))
+    sheet.paste((0, 255, 0, 255), (0, 0, 32, 40))  # frame 0 = green
+    sheet.paste((255, 255, 0, 255), (32, 0, 64, 40))  # frame 1 = yellow
+    sheet.save(mod_dir / "basebits_sheet.png")
+
+    dm = MagicMock()
+    dm.base_path = str(tmp_path)
+    dm.master = "xcom1"
+    dm.extraSprites = {
+        "BASEBITS.PCK": {
+            "subX": 32,
+            "subY": 40,
+            "_source_dir": str(mod_dir),
+            "_file_sources": {0: str(mod_dir)},
+            "files": {0: "basebits_sheet.png"},
+        }
+    }
+
+    rm = ResourceManager(dm, cache_dir=tmp_path / "cache")
+    f0 = rm.get_basebit_sprite(0, ctk_image=False)
+    f1 = rm.get_basebit_sprite(1, ctk_image=False)
+    f2 = rm.get_basebit_sprite(2, ctk_image=False)
+
+    assert f0 is not None and f0.size == (32, 40)
+    assert f0.getpixel((0, 0)) == (0, 255, 0, 255)
+    assert f1 is not None and f1.size == (32, 40)
+    assert f1.getpixel((0, 0)) == (255, 255, 0, 255)
+    assert f2 is not None and f2.getpixel((0, 0)) == (0, 0, 252, 255)
+
+
+def test_get_soldier_sprite_uses_mod_fallback_when_vanilla_fails(tmp_path):
+    """Single-frame mod sheet uses mod_fallback even when vanilla decoding fails."""
+    _make_synthetic_basebits_ufo(tmp_path)
+    mod_dir = tmp_path / "mod"
+    mod_dir.mkdir()
+    # 1-frame sheet at key 0 (does not contain frame 3 requested by drawingRoutine=4)
+    img_sheet = Image.new("RGBA", (32, 40), (12, 34, 56, 255))
+    img_sheet.save(mod_dir / "single.png")
+
+    dm = MagicMock()
+    dm.base_path = str(tmp_path)
+    dm.master = "xcom1"
+    dm.extraSprites = {
+        "MISSING_VANILLA.PCK": {
+            "subX": 32,
+            "subY": 40,
+            "_source_dir": str(mod_dir),
+            "_file_sources": {0: str(mod_dir)},
+            "files": {0: "single.png"},
+        }
+    }
+    dm.armors = {
+        "STR_CUSTOM": {
+            "spriteSheet": "MISSING_VANILLA.PCK",
+            "drawingRoutine": 4,
+        }
+    }
+
+    rm = ResourceManager(dm, cache_dir=tmp_path / "cache")
+    sprite = rm.get_soldier_sprite(
+        MagicMock(armor="STR_CUSTOM", gender=0, look=0), ctk_image=False
+    )
+    assert sprite is not None
+    assert sprite.getpixel((0, 0)) == (12, 34, 56, 255)

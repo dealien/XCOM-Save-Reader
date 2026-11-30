@@ -404,6 +404,25 @@ def test_extractor_cache_security_checks(fake_game_dir, tmp_path, monkeypatch):
     with pytest.raises(PermissionError, match="not owned"):
         pd.VanillaAssetExtractor(fake_game_dir, foreign_dir)
 
+    # POSIX ancestor directory owned by another user must fail closed.
+    ancestor_parent = tmp_path / "other_owner_parent"
+    ancestor_parent.mkdir()
+    ancestor_leaf = ancestor_parent / "sprite_cache"
+    ancestor_leaf.mkdir()
+    real_lstat = pd.os.lstat
+    monkeypatch.setattr(
+        pd.os,
+        "lstat",
+        lambda p: (
+            SimpleNamespace(st_mode=stat_mod.S_IFDIR | 0o700, st_uid=999)
+            if Path(p) == ancestor_parent
+            else SimpleNamespace(st_mode=stat_mod.S_IFDIR | 0o700, st_uid=1000)
+        ),
+    )
+    with pytest.raises(PermissionError, match="not owned"):
+        pd.VanillaAssetExtractor(fake_game_dir, ancestor_leaf)
+    monkeypatch.setattr(pd.os, "lstat", real_lstat)
+
     # POSIX chmod failure must fail closed rather than silently continuing.
     monkeypatch.setattr(
         pd.os,
@@ -444,6 +463,29 @@ def test_extractor_cache_security_checks(fake_game_dir, tmp_path, monkeypatch):
     if sym_cache is not None:
         with pytest.raises(PermissionError, match="Unsafe cache directory"):
             pd.VanillaAssetExtractor(fake_game_dir, sym_cache)
+
+
+def test_extractor_invalidates_when_source_replaced_with_older_mtime(
+    fake_game_dir, tmp_path
+):
+    """Replacing PCK with an older-timestamp file invalidates cached PNGs."""
+    cache = tmp_path / "cache"
+    ex1 = pd.VanillaAssetExtractor(fake_game_dir, cache)
+    assert ex1.get_basebit_sprite(0).getpixel((0, 0)) == RED
+
+    cached_png = ex1.get_cached_sprite_path(
+        "GEOGRAPH/BASEBITS.PCK", 0, pd.PALETTE_BASESCAPE
+    )
+    png_mtime = cached_png.stat().st_mtime
+
+    pck_path = fake_game_dir / "geograph" / "basebits.pck"
+    new_frame = bytes([0, 2, 0xFF])  # palette index 2 (opaque black)
+    pck_path.write_bytes(new_frame + new_frame)
+    older = png_mtime - 100
+    os.utime(pck_path, (older, older))
+
+    ex2 = pd.VanillaAssetExtractor(fake_game_dir, cache)
+    assert ex2.get_basebit_sprite(0).getpixel((0, 0)) == (0, 0, 0, 255)
 
 
 def test_extractor_missing_files(tmp_path):

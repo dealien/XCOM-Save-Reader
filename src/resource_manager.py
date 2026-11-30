@@ -206,6 +206,36 @@ class ResourceManager:
 
         return None
 
+    @staticmethod
+    def _resolve_mod_sprite_path(
+        sprite_def: dict[str, Any],
+        matched_key: int | str,
+        rel_path: str,
+    ) -> str | None:
+        """Resolve and path-traversal-validate a mod extraSprites relative file path."""
+        file_sources = sprite_def.get("_file_sources", {})
+        source_dir = (
+            (
+                file_sources.get(matched_key)
+                or file_sources.get(str(matched_key))
+                or sprite_def.get("_source_dir", "")
+            )
+            if isinstance(file_sources, dict)
+            else sprite_def.get("_source_dir", "")
+        )
+        if not source_dir:
+            return None
+
+        resolved = os.path.realpath(os.path.join(source_dir, rel_path))
+        root = os.path.realpath(source_dir)
+        if not _is_path_within(root, resolved):
+            logger.warning("Blocked path traversal attempt: %s", rel_path)
+            return None
+        if not os.path.exists(resolved):
+            logger.warning("Sprite file missing: %s", resolved)
+            return None
+        return resolved
+
     def _get_mod_sprite(
         self,
         sprite_type: str,
@@ -226,6 +256,72 @@ class ResourceManager:
         if not isinstance(files, dict) or not files:
             return None
 
+        raw_sub_x = sprite_def.get("subX")
+        raw_sub_y = sprite_def.get("subY")
+        try:
+            sub_x = int(raw_sub_x) if raw_sub_x is not None else 0
+            sub_y = int(raw_sub_y) if raw_sub_y is not None else 0
+        except ValueError, TypeError:
+            sub_x, sub_y = 0, 0
+
+        if sub_x > 0 and sub_y > 0:
+            candidates: list[tuple[int, int | str, str]] = []
+            for k, v in files.items():
+                if not isinstance(v, str):
+                    continue
+                try:
+                    start_idx = int(k)
+                except ValueError, TypeError:
+                    continue
+                if start_idx <= index:
+                    candidates.append((start_idx, k, v))
+            candidates.sort(key=lambda item: item[0], reverse=True)
+
+            for start_idx, matched_key, rel_path in candidates:
+                resolved = self._resolve_mod_sprite_path(
+                    sprite_def, matched_key, rel_path
+                )
+                if resolved is None:
+                    continue
+                local_idx = index - start_idx
+                cache_key = (
+                    f"{resolved}_{matched_key}_{local_idx}_{sub_x}x{sub_y}_"
+                    f"{size}_{ctk_image}"
+                )
+                if cache_key in self.image_cache:
+                    return self.image_cache[cache_key]
+                try:
+                    with Image.open(resolved) as img:
+                        img.load()
+                        cols = max(1, img.width // sub_x)
+                        rows = max(1, img.height // sub_y)
+                        total_frames = cols * rows
+                        if local_idx >= total_frames:
+                            continue
+                        if img.width > sub_x or img.height > sub_y or local_idx > 0:
+                            col, row = local_idx % cols, local_idx // cols
+                            frame: Image.Image = img.crop(
+                                (
+                                    col * sub_x,
+                                    row * sub_y,
+                                    (col + 1) * sub_x,
+                                    (row + 1) * sub_y,
+                                )
+                            )
+                        else:
+                            frame = img
+                        result = self._format_image(
+                            frame, size=size, ctk_image=ctk_image
+                        )
+                    self.image_cache[cache_key] = result
+                    return result
+                except Exception as e:
+                    logger.error("Failed to load sprite %s: %s", resolved, e)
+                    return None
+
+            if not allow_first_fallback:
+                return None
+
         if index in files:
             matched_key: int | str = index
         elif str(index) in files:
@@ -236,31 +332,10 @@ class ResourceManager:
             return None
 
         rel_path = files[matched_key]
-        file_sources = sprite_def.get("_file_sources", {})
-        source_dir = (
-            (
-                file_sources.get(matched_key)
-                or file_sources.get(str(matched_key))
-                or sprite_def.get("_source_dir", "")
-            )
-            if isinstance(file_sources, dict)
-            else sprite_def.get("_source_dir", "")
-        )
-        if not source_dir:
+        if not isinstance(rel_path, str):
             return None
-
-        # OXCE paths are relative to the mod/standard dir
-        abs_path = os.path.join(source_dir, rel_path)
-
-        # Prevent path traversal (e.g. "../../secrets")
-        resolved = os.path.realpath(abs_path)
-        root = os.path.realpath(source_dir)
-        if not _is_path_within(root, resolved):
-            logger.warning(f"Blocked path traversal attempt: {rel_path}")
-            return None
-
-        if not os.path.exists(resolved):
-            logger.warning(f"Sprite file missing: {resolved}")
+        resolved = self._resolve_mod_sprite_path(sprite_def, matched_key, rel_path)
+        if resolved is None:
             return None
 
         cache_key = f"{resolved}_{matched_key}_{size}_{ctk_image}"
@@ -275,7 +350,7 @@ class ResourceManager:
             self.image_cache[cache_key] = result
             return result
         except Exception as e:
-            logger.error(f"Failed to load sprite {resolved}: {e}")
+            logger.error("Failed to load sprite %s: %s", resolved, e)
             return None
 
     @overload
@@ -351,7 +426,9 @@ class ResourceManager:
         size: tuple[int, int] | None = None,
     ) -> ctk.CTkImage | Image.Image | None:
         """Retrieve sprite from mod extraSprites or fall back to vanilla extractor."""
-        cache_key = f"{cache_prefix}_{index}_{size}_{ctk_image}"
+        base_path = getattr(self.data_manager, "base_path", None)
+        master = getattr(self.data_manager, "master", "xcom1")
+        cache_key = f"{cache_prefix}_{index}_{size}_{ctk_image}_{base_path}_{master}"
         if cache_key in self.image_cache:
             return self.image_cache[cache_key]
 
@@ -890,26 +967,12 @@ class ResourceManager:
             parsed_entries.append((start_idx, orig_key, rel_path))
         parsed_entries.sort(key=lambda entry: entry[0])
 
-        file_sources = sprite_def.get("_file_sources", {})
         mod_frames: dict[int, Image.Image] = {}
         mod_fallback: Image.Image | None = None
 
         for start_idx, orig_key, rel_path in parsed_entries:
-            source_dir = (
-                (
-                    file_sources.get(orig_key)
-                    or file_sources.get(str(orig_key))
-                    or sprite_def.get("_source_dir", "")
-                )
-                if isinstance(file_sources, dict)
-                else sprite_def.get("_source_dir", "")
-            )
-            if not source_dir:
-                continue
-
-            resolved = os.path.realpath(os.path.join(source_dir, rel_path))
-            root = os.path.realpath(source_dir)
-            if not _is_path_within(root, resolved) or not os.path.exists(resolved):
+            resolved = self._resolve_mod_sprite_path(sprite_def, orig_key, rel_path)
+            if resolved is None:
                 continue
 
             try:
@@ -1070,7 +1133,7 @@ class ResourceManager:
             for idx in frame_indices:
                 if idx in combined_frames:
                     canvas.alpha_composite(combined_frames[idx])
-        elif mod_fallback is not None:
+        if canvas is None and mod_fallback is not None:
             canvas = Image.new("RGBA", (frame_w, frame_h), (0, 0, 0, 0))
             canvas.alpha_composite(mod_fallback)
 

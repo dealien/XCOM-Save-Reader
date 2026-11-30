@@ -26,7 +26,10 @@ import logging
 import os
 import stat
 import struct
+import tempfile
+import uuid
 from collections.abc import Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -558,45 +561,113 @@ class VanillaAssetExtractor:
             str(self.game_dir.resolve()).encode("utf-8")
         ).hexdigest()[:12]
         self._palettes: list[list[RGBA]] | None = None
-        self._palettes_mtime: float | None = None
+        self._palettes_sig: tuple[int, int] | None = None
         self._archive_cache: dict[
-            tuple[str, int], tuple[tuple[float, float | None, float], list[Image.Image]]
+            tuple[str, int],
+            tuple[
+                tuple[tuple[int, int], tuple[int, int] | None, tuple[int, int]],
+                list[Image.Image],
+            ],
         ] = {}
         self._raw_unit_cache: dict[
-            str, tuple[tuple[float, float | None], bytes, list[int]]
+            str,
+            tuple[tuple[tuple[int, int], tuple[int, int] | None], bytes, list[int]],
         ] = {}
         self._resolved_path_cache: dict[str, Path] = {}
 
-    def _ensure_secure_cache_dir(self) -> None:
-        if self.cache_dir.is_symlink() or (
-            self.cache_dir.exists() and not self.cache_dir.is_dir()
-        ):
-            raise PermissionError(f"Unsafe cache directory path: {self.cache_dir}")
-        self.cache_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        st = os.lstat(self.cache_dir)
+    def _iter_managed_dirs(self) -> list[Path]:
+        """Return cache_dir (plus ancestors strictly below system temp root)."""
+        abs_cache = Path(os.path.abspath(self.cache_dir))
+        raw_temp = os.path.abspath(tempfile.gettempdir())
+        for candidate_base in (Path(raw_temp).resolve(), Path(raw_temp)):
+            if abs_cache.is_relative_to(candidate_base):
+                rel = abs_cache.relative_to(candidate_base)
+                if rel.parts:
+                    dirs: list[Path] = []
+                    curr = candidate_base
+                    for part in rel.parts:
+                        curr = curr / part
+                        dirs.append(curr)
+                    return dirs
+        return [abs_cache]
+
+    def _validate_dir_entry(self, directory: Path, is_leaf: bool) -> None:
+        """Validate a cache directory or ancestor against symlink/ownership issues."""
+        st = os.lstat(directory)
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-            raise PermissionError(f"Unsafe cache directory path: {self.cache_dir}")
+            raise PermissionError(f"Unsafe cache directory path: {directory}")
         getuid = getattr(os, "getuid", None)
         if getuid is not None:
             if st.st_uid != getuid():
                 raise PermissionError(
-                    f"Cache directory {self.cache_dir} is not owned by current user"
+                    f"Cache directory {directory} is not owned by current user"
                 )
-            try:
-                os.chmod(self.cache_dir, 0o700)
-            except OSError as e:
+            if (st.st_mode & 0o022) != 0:
                 raise PermissionError(
-                    f"Could not secure cache directory {self.cache_dir}"
-                ) from e
-            if (os.lstat(self.cache_dir).st_mode & 0o777) != 0o700:
-                raise PermissionError(
-                    f"Cache directory {self.cache_dir} permissions are not 0o700"
+                    f"Cache directory {directory} has group/world write permissions"
                 )
-        else:
-            try:
-                os.chmod(self.cache_dir, 0o700)
-            except OSError:
-                logger.debug("Could not chmod cache directory %s", self.cache_dir)
+            if is_leaf and (st.st_mode & 0o777) != 0o700:
+                raise PermissionError(
+                    f"Cache directory {directory} permissions are not 0o700"
+                )
+
+    def _validate_cache_dir_tree(self) -> None:
+        """Re-validate cache_dir and its managed ancestors via lstat."""
+        managed_dirs = self._iter_managed_dirs()
+        for idx, directory in enumerate(managed_dirs):
+            self._validate_dir_entry(directory, is_leaf=(idx == len(managed_dirs) - 1))
+
+    def _ensure_secure_cache_dir(self) -> None:
+        managed_dirs = self._iter_managed_dirs()
+        abs_cache = managed_dirs[-1]
+        getuid = getattr(os, "getuid", None)
+
+        for idx, directory in enumerate(managed_dirs):
+            if directory.is_symlink() or (
+                directory.exists() and not directory.is_dir()
+            ):
+                raise PermissionError(f"Unsafe cache directory path: {directory}")
+            if len(managed_dirs) == 1:
+                directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            else:
+                directory.mkdir(exist_ok=True, mode=0o700)
+
+            is_leaf = idx == len(managed_dirs) - 1
+            is_app_dir = (
+                is_leaf
+                or directory.name.startswith("xcom-save-reader")
+                or directory.name == "sprite_cache"
+            )
+            st = os.lstat(directory)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                raise PermissionError(f"Unsafe cache directory path: {directory}")
+
+            if getuid is not None:
+                if st.st_uid != getuid():
+                    raise PermissionError(
+                        f"Cache directory {directory} is not owned by current user"
+                    )
+                if is_app_dir:
+                    try:
+                        os.chmod(directory, 0o700)
+                    except OSError as e:
+                        raise PermissionError(
+                            f"Could not secure cache directory {directory}"
+                        ) from e
+                    st = os.lstat(directory)
+                    if (st.st_mode & 0o777) != 0o700:
+                        raise PermissionError(
+                            f"Cache directory {directory} permissions are not 0o700"
+                        )
+                elif (st.st_mode & 0o022) != 0:
+                    raise PermissionError(
+                        f"Cache directory {directory} has group/world write permissions"
+                    )
+            elif is_leaf:
+                try:
+                    os.chmod(directory, 0o700)
+                except OSError:
+                    logger.debug("Could not chmod cache directory %s", abs_cache)
 
     def _resolve_case_insensitive(self, relative_path: str) -> Path | None:
         """Find a file in ``game_dir`` regardless of DOS upper/lowercase naming."""
@@ -625,6 +696,11 @@ class VanillaAssetExtractor:
             return current
         return None
 
+    @staticmethod
+    def _file_sig(path: Path) -> tuple[int, int]:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size)
+
     def get_palette(self, palette_index: int = PALETTE_BASESCAPE) -> list[RGBA]:
         """Return the requested 256-color RGBA palette from ``GEODATA/PALETTES.DAT``."""
         pal_path = self._resolve_case_insensitive("GEODATA/PALETTES.DAT")
@@ -632,10 +708,10 @@ class VanillaAssetExtractor:
             raise FileNotFoundError(
                 f"Could not find GEODATA/PALETTES.DAT in {self.game_dir}"
             )
-        pal_mtime = pal_path.stat().st_mtime
-        if self._palettes is None or self._palettes_mtime != pal_mtime:
+        pal_sig = self._file_sig(pal_path)
+        if self._palettes is None or self._palettes_sig != pal_sig:
             self._palettes = load_palettes_dat(pal_path)
-            self._palettes_mtime = pal_mtime
+            self._palettes_sig = pal_sig
 
         if not (0 <= palette_index < len(self._palettes)):
             raise IndexError(
@@ -657,19 +733,19 @@ class VanillaAssetExtractor:
         pck_path = self._resolve_case_insensitive(pck_rel_path)
         if pck_path is None:
             raise FileNotFoundError(f"Missing PCK archive: {pck_rel_path}")
-        pck_mtime = pck_path.stat().st_mtime
+        pck_sig = self._file_sig(pck_path)
 
         tab_path: Path | None = None
-        tab_mtime: float | None = None
+        tab_sig: tuple[int, int] | None = None
         if tab_rel_path is not None:
             tab_path = self._resolve_case_insensitive(tab_rel_path)
             if tab_path is None:
                 raise FileNotFoundError(f"Missing TAB index: {tab_rel_path}")
-            tab_mtime = tab_path.stat().st_mtime
+            tab_sig = self._file_sig(tab_path)
 
         palette = self.get_palette(palette_index)
-        pal_mtime = self._palettes_mtime if self._palettes_mtime is not None else 0.0
-        source_sig = (pck_mtime, tab_mtime, pal_mtime)
+        pal_sig = self._palettes_sig if self._palettes_sig is not None else (0, 0)
+        source_sig = (pck_sig, tab_sig, pal_sig)
 
         cached = self._archive_cache.get(cache_key)
         if cached is None or cached[0] != source_sig:
@@ -699,26 +775,110 @@ class VanillaAssetExtractor:
         )
         return self.cache_dir / filename
 
+    def _compute_source_signature(
+        self,
+        pck_rel_path: str,
+        tab_rel_path: str | None = None,
+    ) -> str | None:
+        """Compute a content-version signature from PCK, TAB, and PALETTES metadata."""
+        rel_paths = [pck_rel_path, "GEODATA/PALETTES.DAT"]
+        if tab_rel_path is not None:
+            rel_paths.append(tab_rel_path)
+        parts: list[str] = []
+        for rel_path in rel_paths:
+            src_path = self._resolve_case_insensitive(rel_path)
+            if src_path is None:
+                return None
+            mtime_ns, size = self._file_sig(src_path)
+            parts.append(f"{rel_path}:{mtime_ns}:{size}")
+        return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]
+
+    def _read_fresh_cached_sprite(
+        self,
+        cached_path: Path,
+        pck_rel_path: str,
+        tab_rel_path: str | None = None,
+    ) -> Image.Image | None:
+        """Safely read cached PNG if cache tree is trusted and source sig matches."""
+        self._validate_cache_dir_tree()
+        if cached_path.is_symlink():
+            raise PermissionError(f"Refusing to read symlink cache path: {cached_path}")
+        try:
+            st = os.lstat(cached_path)
+        except FileNotFoundError:
+            return None
+        if stat.S_ISLNK(st.st_mode):
+            raise PermissionError(f"Refusing to read symlink cache path: {cached_path}")
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        getuid = getattr(os, "getuid", None)
+        if getuid is not None and st.st_uid != getuid():
+            raise PermissionError(
+                f"Cached sprite {cached_path} is not owned by current user"
+            )
+
+        expected_sig = self._compute_source_signature(pck_rel_path, tab_rel_path)
+        if expected_sig is None:
+            return None
+
+        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(cached_path, open_flags)
+        with os.fdopen(fd, "rb") as f:
+            with Image.open(f) as cached_img:
+                cached_img.load()
+                if cached_img.info.get("xcom_source_sig") != expected_sig:
+                    return None
+                return cached_img.convert("RGBA")
+
     def _is_cache_fresh(
         self,
         cached_path: Path,
         pck_rel_path: str,
         tab_rel_path: str | None = None,
     ) -> bool:
-        """Return True if cached PNG exists and is no older than its source files."""
-        if cached_path.is_symlink() or not cached_path.is_file():
-            return False
+        """Return True if cached PNG exists, is trusted, and matches source sig."""
+        return (
+            self._read_fresh_cached_sprite(cached_path, pck_rel_path, tab_rel_path)
+            is not None
+        )
 
-        cached_mtime = cached_path.stat().st_mtime
-        rel_paths = [pck_rel_path, "GEODATA/PALETTES.DAT"]
-        if tab_rel_path is not None:
-            rel_paths.append(tab_rel_path)
-        for rel_path in rel_paths:
-            src_path = self._resolve_case_insensitive(rel_path)
-            if src_path is not None and src_path.stat().st_mtime > cached_mtime:
-                return False
+    def _save_cached_png(
+        self,
+        cached_path: Path,
+        img: Image.Image,
+        source_sig: str | None,
+    ) -> None:
+        """Atomically write cached PNG without following symlinks."""
+        self._validate_cache_dir_tree()
+        if cached_path.is_symlink():
+            raise PermissionError(
+                f"Refusing to write to symlink cache path: {cached_path}"
+            )
+        pnginfo = PngImagePlugin.PngInfo()
+        if source_sig is not None:
+            pnginfo.add_text("xcom_source_sig", source_sig)
 
-        return True
+        tmp_path = cached_path.parent / f".tmp_{cached_path.name}_{uuid.uuid4().hex}"
+        open_flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
+        fd = os.open(tmp_path, open_flags, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                img.save(f, format="PNG", pnginfo=pnginfo)
+            if cached_path.is_symlink():
+                raise PermissionError(
+                    f"Refusing to write to symlink cache path: {cached_path}"
+                )
+            os.replace(tmp_path, cached_path)
+        except Exception:
+            with suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+            raise
 
     def _get_archive_sprite(
         self,
@@ -733,8 +893,11 @@ class VanillaAssetExtractor:
         cached_path = self.get_cached_sprite_path(
             pck_rel_path, sprite_index, palette_index
         )
-        if self._is_cache_fresh(cached_path, pck_rel_path, tab_rel_path):
-            return Image.open(cached_path).convert("RGBA")
+        cached_img = self._read_fresh_cached_sprite(
+            cached_path, pck_rel_path, tab_rel_path
+        )
+        if cached_img is not None:
+            return cached_img
 
         frames = self._load_archive(
             pck_rel_path=pck_rel_path,
@@ -750,11 +913,8 @@ class VanillaAssetExtractor:
                 f"(0..{len(frames) - 1})"
             )
         img = frames[sprite_index]
-        if cached_path.is_symlink():
-            raise PermissionError(
-                f"Refusing to write to symlink cache path: {cached_path}"
-            )
-        img.save(cached_path, format="PNG")
+        source_sig = self._compute_source_signature(pck_rel_path, tab_rel_path)
+        self._save_cached_png(cached_path, img, source_sig)
         return img
 
     def get_basebit_sprite(self, sprite_index: int) -> Image.Image:
@@ -801,11 +961,11 @@ class VanillaAssetExtractor:
         pck_path = self._resolve_case_insensitive(f"UNITS/{pck_name}")
         if pck_path is None:
             raise FileNotFoundError(f"Missing unit PCK archive: UNITS/{pck_name}")
-        pck_mtime = pck_path.stat().st_mtime
+        pck_sig = self._file_sig(pck_path)
         stem = Path(pck_name).stem
         tab_path = self._resolve_case_insensitive(f"UNITS/{stem}.TAB")
-        tab_mtime = tab_path.stat().st_mtime if tab_path is not None else None
-        unit_sig = (pck_mtime, tab_mtime)
+        tab_sig = self._file_sig(tab_path) if tab_path is not None else None
+        unit_sig = (pck_sig, tab_sig)
 
         cached_unit = self._raw_unit_cache.get(cache_key)
         if cached_unit is None or cached_unit[0] != unit_sig:
