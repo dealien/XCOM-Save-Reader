@@ -96,6 +96,35 @@ class DummyCTkScrollableFrame:
     def pack(self, **kwargs):
         pass
 
+    def grid(self, **kwargs):
+        pass
+
+    def grid_rowconfigure(self, index, weight=1):
+        pass
+
+    def grid_columnconfigure(self, index, weight=1):
+        pass
+
+    def winfo_children(self):
+        return []
+
+
+class DummyCTkEntry:
+    def __init__(self, master=None, **kwargs):
+        self.value = ""
+
+    def grid(self, **kwargs):
+        pass
+
+    def pack(self, **kwargs):
+        pass
+
+    def bind(self, event, command):
+        pass
+
+    def get(self):
+        return self.value
+
 
 class DummyTreeview:
     def __init__(self, master=None, **kwargs):
@@ -167,13 +196,23 @@ class TestBaseView(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         """Setup mocks for the entire class."""
-        cls._original_modules = {
+        original_modules = {
             "customtkinter": sys.modules.get("customtkinter"),
             "tkinter": sys.modules.get("tkinter"),
             "tkinter.ttk": sys.modules.get("tkinter.ttk"),
             "PIL": sys.modules.get("PIL"),
             "PIL.Image": sys.modules.get("PIL.Image"),
         }
+
+        def _restore_modules():
+            for mod_name, original_mod in original_modules.items():
+                if original_mod is None:
+                    sys.modules.pop(mod_name, None)
+                else:
+                    sys.modules[mod_name] = original_mod
+            sys.modules.pop("views.base_view", None)
+
+        cls.addClassCleanup(_restore_modules)
 
         mock_ctk = MagicMock()
         mock_ctk.CTkFrame = DummyCTkFrame
@@ -182,6 +221,7 @@ class TestBaseView(unittest.TestCase):
         mock_ctk.CTkOptionMenu = DummyCTkOptionMenu
         mock_ctk.CTkTabview = DummyCTkTabview
         mock_ctk.CTkScrollableFrame = DummyCTkScrollableFrame
+        mock_ctk.CTkEntry = DummyCTkEntry
         mock_ctk.CTkFont = MagicMock()
         sys.modules["customtkinter"] = mock_ctk
 
@@ -203,18 +243,6 @@ class TestBaseView(unittest.TestCase):
 
         global BaseView
         BaseView = views.base_view.BaseView
-
-    @classmethod
-    def tearDownClass(cls):
-        """Restore sys.modules to prevent test pollution."""
-        for mod_name, original_mod in cls._original_modules.items():
-            if original_mod is None:
-                sys.modules.pop(mod_name, None)
-            else:
-                sys.modules[mod_name] = original_mod
-
-        # Remove the imported module so it can be cleanly re-imported by other tests
-        sys.modules.pop("views.base_view", None)
 
     def setUp(self):
         self.mock_parent = MagicMock()
@@ -340,6 +368,37 @@ class TestBaseView(unittest.TestCase):
 
             # Verify insert called
             tree_instance.insert.assert_called()
+
+    def test_populate_soldier_tree_attaches_sprites(self):
+        """Base soldier list attaches 32x40 soldier sprites and retains references."""
+        s1 = MagicMock(
+            id=1,
+            recovery=0,
+            training=False,
+            psi_training=False,
+            rank=0,
+            type="STR_SOLDIER",
+            name="Soldier 1",
+            missions=1,
+            kills=0,
+        )
+        self.view.soldier_tree = MagicMock()
+        self.view.soldier_tree.get_children.return_value = []
+        self.mock_controller.resource_manager.get_soldier_sprite.return_value = (
+            MagicMock()
+        )
+
+        with patch("views.base_view.ImageTk") as mock_imagetk:
+            mock_photo = MagicMock()
+            mock_imagetk.PhotoImage.return_value = mock_photo
+            self.view.populate_soldier_tree([s1])
+
+        self.mock_controller.resource_manager.get_soldier_sprite.assert_called_once_with(
+            s1, ctk_image=False, size=(32, 40)
+        )
+        self.view.soldier_tree.insert.assert_called_once()
+        assert self.view.soldier_tree.insert.call_args.kwargs.get("image") is mock_photo
+        assert self.view._soldier_row_images == [mock_photo]
 
     def test_render_transfers(self):
         """Test transfer rendering"""
@@ -606,6 +665,153 @@ class TestBaseView(unittest.TestCase):
             texts = [c.kwargs.get("text") for c in MockLabel.call_args_list]
             self.assertIn("Unknown Shipment", texts)
             self.assertIn("?", texts)
+
+    def test_render_overview_renders_base_layout_and_crafts(self):
+        """Overview requests 6x6 base layout and renders craft status rows."""
+        base = MagicMock()
+        base.facilities = [MagicMock(type="STR_HANGAR", x=0, y=0, build_time=0)]
+        craft = MagicMock()
+        craft.type = "STR_SKYRANGER"
+        craft.id = 1
+        craft.name = "Skyranger-1"
+        craft.status = "STR_READY"
+        base.crafts = [craft]
+
+        with patch("customtkinter.CTkLabel") as MockLabel:
+            self.view.render_overview(base)
+
+            self.mock_controller.resource_manager.render_base_layout.assert_called_once_with(
+                base, scale=2
+            )
+            self.mock_controller.resource_manager.get_craft_sprite.assert_called_once_with(
+                "STR_SKYRANGER"
+            )
+            texts = [c.kwargs.get("text") for c in MockLabel.call_args_list]
+            self.assertIn("Base Layout", texts)
+            self.assertIn("Crafts", texts)
+            self.assertIn("Skyranger-1 (TR[STR_READY])", texts)
+
+    def test_render_storage_requests_item_sprites(self):
+        """Storage view builds contiguous grid and text list via resource_manager."""
+        base = MagicMock()
+        base.items = {"STR_RIFLE": 10}
+
+        with patch("customtkinter.CTkLabel") as MockLabel:
+            self.view.render_storage(base)
+
+        self.mock_controller.resource_manager.render_storage_grid.assert_called_once_with(
+            [("STR_RIFLE", 10)], grid_cols=16, scale=2
+        )
+        self.mock_controller.resource_manager.get_item_sprite.assert_called_once_with(
+            "STR_RIFLE", size=(24, 36)
+        )
+        # Only one list label with item name should appear (no duplicate grid caption)
+        texts = [c.kwargs.get("text") for c in MockLabel.call_args_list]
+        self.assertEqual(texts.count("TR[STR_RIFLE]"), 1)
+
+    def test_render_storage_search_filters_items(self):
+        """Typing in the storage search entry filters both grid and list views."""
+        base = MagicMock()
+        base.items = {"STR_RIFLE": 10, "STR_PISTOL": 5}
+
+        with patch("customtkinter.CTkLabel") as MockLabel:
+            self.view.render_storage(base)
+            MockLabel.reset_mock()
+            self.mock_controller.resource_manager.reset_mock()
+
+            self.view.storage_search_entry.value = "rifle"
+            self.view._filter_storage_items()
+
+            texts = [c.kwargs.get("text") for c in MockLabel.call_args_list]
+            self.assertIn("TR[STR_RIFLE]", texts)
+            self.assertNotIn("TR[STR_PISTOL]", texts)
+            self.mock_controller.resource_manager.render_storage_grid.assert_called_once_with(
+                [("STR_RIFLE", 10)], grid_cols=16, scale=2
+            )
+
+    def test_render_storage_sort_modes(self):
+        """Sort dropdown reorders items by Name, ID, Quantity, Type, and Order."""
+        self.mock_controller.translation_manager.get.side_effect = {
+            "STR_Z_ID": "Alpha Item",
+            "STR_A_ID": "Zebra Item",
+            "STR_M_ID": "Beta Item",
+        }.get
+        self.mock_controller.data_manager.items = {
+            "STR_Z_ID": {"categories": ["Equipment"], "battleType": 6, "listOrder": 30},
+            "STR_A_ID": {"categories": ["Weapons"], "battleType": 1, "listOrder": 20},
+            "STR_M_ID": {"categories": ["Ammo"], "battleType": 2, "listOrder": 10},
+        }
+        base = MagicMock()
+        base.items = {"STR_Z_ID": 10, "STR_A_ID": 20, "STR_M_ID": 5}
+
+        with patch("customtkinter.CTkLabel"):
+            self.view.render_storage(base)
+            self.mock_controller.resource_manager.render_storage_grid.assert_called_with(
+                [("STR_Z_ID", 10), ("STR_M_ID", 5), ("STR_A_ID", 20)],
+                grid_cols=16,
+                scale=2,
+            )
+
+            self.view._on_storage_sort_change("ID")
+            self.mock_controller.resource_manager.render_storage_grid.assert_called_with(
+                [("STR_A_ID", 20), ("STR_M_ID", 5), ("STR_Z_ID", 10)],
+                grid_cols=16,
+                scale=2,
+            )
+
+            self.view._on_storage_sort_change("Quantity")
+            self.mock_controller.resource_manager.render_storage_grid.assert_called_with(
+                [("STR_A_ID", 20), ("STR_Z_ID", 10), ("STR_M_ID", 5)],
+                grid_cols=16,
+                scale=2,
+            )
+
+            self.view._on_storage_sort_change("Type")
+            self.mock_controller.resource_manager.render_storage_grid.assert_called_with(
+                [("STR_M_ID", 5), ("STR_Z_ID", 10), ("STR_A_ID", 20)],
+                grid_cols=16,
+                scale=2,
+            )
+
+            self.view._on_storage_sort_change("List Order")
+            self.mock_controller.resource_manager.render_storage_grid.assert_called_with(
+                [("STR_M_ID", 5), ("STR_A_ID", 20), ("STR_Z_ID", 10)],
+                grid_cols=16,
+                scale=2,
+            )
+
+    def test_storage_search_debounce_and_noop_skip(self):
+        """Keystrokes debounce via after/after_cancel and unchanged state is skipped."""
+        base = MagicMock()
+        base.items = {"STR_RIFLE": 10, "STR_PISTOL": 5}
+
+        with patch("customtkinter.CTkLabel"):
+            self.view.render_storage(base)
+            self.mock_controller.resource_manager.reset_mock()
+
+            # Calling _filter_storage_items with unchanged state skips render.
+            self.view._filter_storage_items()
+            self.mock_controller.resource_manager.render_storage_grid.assert_not_called()
+
+            self.view.after = MagicMock(side_effect=["timer-1", "timer-2"])
+            self.view.after_cancel = MagicMock()
+
+            self.view.storage_search_entry.value = "r"
+            self.view._schedule_storage_filter()
+            self.view.after.assert_called_once()
+            self.mock_controller.resource_manager.render_storage_grid.assert_not_called()
+
+            self.view.storage_search_entry.value = "ri"
+            self.view._schedule_storage_filter()
+            self.view.after_cancel.assert_called_once_with("timer-1")
+            assert self.view.after.call_count == 2
+            self.mock_controller.resource_manager.render_storage_grid.assert_not_called()
+
+            scheduled_cb = self.view.after.call_args.args[1]
+            scheduled_cb()
+            self.mock_controller.resource_manager.render_storage_grid.assert_called_once_with(
+                [("STR_RIFLE", 10)], grid_cols=16, scale=2
+            )
 
 
 if __name__ == "__main__":
